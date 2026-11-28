@@ -8,6 +8,7 @@
 import { decodeEventLog, getAddress, toEventSelector, type Abi, type AbiEvent, type Hex } from "viem";
 import { formatValue } from "./abiForm";
 import { pageRanges, LOG_PAGE_SPAN } from "./proxy";
+import { withLogsRetry } from "@/lib/harness/logPaging";
 import { canonicalSignature, lookupEvent } from "./signatures";
 import type { ChainReader, RawLog } from "./types";
 
@@ -74,7 +75,9 @@ export async function recentLogs(
   const a = getAddress(address);
   const logs: RawLog[] = [];
   for (const [lo, hi] of pageRanges(fromBlock, toBlock)) {
-    const page = await reader.getLogs({ address: a, fromBlock: lo, toBlock: hi });
+    // A retryable -32002 retries the same window; an exhausted retry rejects the
+    // read (LogsUnavailableError) rather than returning a history with a gap.
+    const page = await withLogsRetry(() => reader.getLogs({ address: a, fromBlock: lo, toBlock: hi }), lo, hi);
     page.sort((x, y) => Number((y.blockNumber ?? 0n) - (x.blockNumber ?? 0n)) || (y.logIndex ?? 0) - (x.logIndex ?? 0));
     logs.push(...page);
   }

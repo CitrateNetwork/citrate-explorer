@@ -9,6 +9,7 @@
  */
 import { getAddress, type Address, type Hex } from "viem";
 import type { ChainReader } from "./types";
+import { withLogsRetry } from "@/lib/harness/logPaging";
 
 /** bytes32(uint256(keccak256("eip1967.proxy.implementation")) - 1) */
 export const EIP1967_IMPLEMENTATION_SLOT: Hex = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
@@ -143,7 +144,13 @@ export async function implementationHistory(
   const a = getAddress(address);
   const entries: ImplementationChange[] = [];
   for (const [lo, hi] of pageRanges(range.fromBlock, range.toBlock)) {
-    const logs = await reader.getLogs({ address: a, fromBlock: lo, toBlock: hi, topics: [[UPGRADED_TOPIC, BEACON_UPGRADED_TOPIC]] });
+    // A retryable -32002 retries the same window; an exhausted retry rejects the
+    // read (LogsUnavailableError) rather than returning a history with a gap.
+    const logs = await withLogsRetry(
+      () => reader.getLogs({ address: a, fromBlock: lo, toBlock: hi, topics: [[UPGRADED_TOPIC, BEACON_UPGRADED_TOPIC]] }),
+      lo,
+      hi,
+    );
     const page: ImplementationChange[] = [];
     for (const l of logs) {
       const t0 = l.topics[0]?.toLowerCase();
