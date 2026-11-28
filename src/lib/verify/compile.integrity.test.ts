@@ -1,13 +1,18 @@
 /**
  * The soljson loader verifies the downloaded build against the keccak256 the
- * release list publishes, and only THEN evaluates it. compile.test.ts covers
- * list membership; this suite pins the digest check itself and the list-entry
- * digest shape. The "compiler" payloads are tiny scripts that set a marker
- * when evaluated, so the tests observe whether code ran. No network is touched.
+ * release list publishes, and only a matching build reaches the cache the
+ * sandbox child evaluates. compile.test.ts covers list membership; this suite
+ * pins the digest check in ensureVerifiedBinary and the list-entry digest
+ * shape. The "compiler" payloads are tiny scripts that set a marker if
+ * evaluated, so the tests also observe that nothing here runs them. No network
+ * is touched; the cache is a fresh temp directory per test.
  */
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { keccak256, toBytes } from "viem";
-import { compileSolidity, resolveVerifiedBuild } from "./compile";
+import { ensureVerifiedBinary, resolveVerifiedBuild } from "./compile";
 
 const BUILD = "v0.8.26+commit.8a97fa7a";
 const FILE = `soljson-${BUILD}.js`;
@@ -35,37 +40,51 @@ function serve(digest: string, body: string) {
 }
 
 const evaluated = () => (globalThis as Record<string, unknown>)[MARK] ?? 0;
+let cacheDir: string;
 
 beforeEach(() => {
   delete (globalThis as Record<string, unknown>)[MARK];
+  cacheDir = mkdtempSync(join(tmpdir(), "solc-cache-"));
 });
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   delete (globalThis as Record<string, unknown>)[MARK];
+  rmSync(cacheDir, { recursive: true, force: true });
 });
 
 describe("soljson integrity check", () => {
-  it("refuses a build whose bytes do not match the published digest, without evaluating it", async () => {
+  it("refuses a build whose bytes do not match the published digest, and caches nothing", async () => {
     serve(keccak256(toBytes(PAYLOAD)), TAMPERED);
-    await expect(compileSolidity("0.8.26", {})).rejects.toThrow(/integrity check failed/);
+    await expect(ensureVerifiedBinary("0.8.26", cacheDir)).rejects.toThrow(/integrity check failed/);
+    expect(readdirSync(cacheDir)).toEqual([]);
     expect(evaluated()).toBe(0);
   });
 
   it("refuses an empty download against a real digest", async () => {
     serve(keccak256(toBytes(PAYLOAD)), "");
-    await expect(compileSolidity("0.8.26", {})).rejects.toThrow(/integrity check failed/);
+    await expect(ensureVerifiedBinary("0.8.26", cacheDir)).rejects.toThrow(/integrity check failed/);
+    expect(readdirSync(cacheDir)).toEqual([]);
     expect(evaluated()).toBe(0);
   });
 
-  it("compares digests case-insensitively and evaluates a matching build exactly once", async () => {
+  it("compares digests case-insensitively and caches a matching build without running it", async () => {
     serve(keccak256(toBytes(PAYLOAD)).toUpperCase().replace(/^0X/, "0x"), PAYLOAD);
-    // The marker payload is not a real compiler, so wrapping it fails AFTER the
-    // digest matched and the code ran; what matters is that it was not refused
-    // as an integrity failure.
-    const err = await compileSolidity("0.8.26", {}).catch((e: Error) => e);
-    expect(String(err)).not.toMatch(/integrity check failed/);
-    expect(evaluated()).toBe(1);
+    const bin = await ensureVerifiedBinary("0.8.26", cacheDir);
+    expect(bin.path).toBe(join(cacheDir, FILE));
+    expect(readFileSync(bin.path, "utf8")).toBe(PAYLOAD);
+    expect(evaluated()).toBe(0);
+  });
+
+  it("a cached file that no longer matches the digest is re-downloaded and re-checked", async () => {
+    serve(keccak256(toBytes(PAYLOAD)), PAYLOAD);
+    await ensureVerifiedBinary("0.8.26", cacheDir);
+    serve(keccak256(toBytes(PAYLOAD)), TAMPERED);
+    // The cached copy still matches, so the tampered download is never fetched.
+    await expect(ensureVerifiedBinary("0.8.26", cacheDir)).resolves.toBeDefined();
+    serve(keccak256(toBytes(TAMPERED + "x")), TAMPERED);
+    // Now the cache no longer matches the published digest and the fresh bytes do not either.
+    await expect(ensureVerifiedBinary("0.8.26", cacheDir)).rejects.toThrow(/integrity check failed/);
   });
 });
 
