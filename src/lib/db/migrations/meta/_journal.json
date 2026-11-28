@@ -36,6 +36,20 @@
       "when": 1790351534230,
       "tag": "0004_api_key_scheme",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1793757797181,
+      "tag": "0005_indexer_genesis_hash",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1793797162891,
+      "tag": "0006_verification_v2",
+      "breakpoints": true
     }
   ]
 }

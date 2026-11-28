@@ -1,4 +1,5 @@
-import { getDagBlock, dagStats } from "@/lib/citrate/rpc";
+import { getDagBlock } from "@/lib/citrate/rpc";
+import { sharedDagStats } from "@/lib/citrate/sharedDagStats";
 import { harnessClient } from "@/lib/harness/client";
 import { clientIp } from "@/lib/api/keys";
 import { checkRateLimit } from "@/lib/api/ratelimit";
@@ -18,7 +19,8 @@ import { publicMessage } from "@/lib/api/errors";
  * Each vertex carries the GHOSTDAG fields the renderer needs: blue_score, the
  * selected parent, and merge parents (now that the node exposes them).
  *
- * Data source (Rule 11): live `eth_getBlockByNumber` + `citrate_getDagStats`.
+ * Data source (Rule 11): live `eth_getBlockByNumber` + `citrate_getDagStats` (the
+ * instance-wide shared snapshot, src/lib/citrate/sharedDagStats.ts).
  */
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -63,7 +65,7 @@ function toVertex(b: NonNullable<Awaited<ReturnType<typeof getDagBlock>>>): Vert
 
 async function safeStats() {
   try {
-    const s = await dagStats();
+    const s = await sharedDagStats(); // one snapshot per instance, shared by every stream
     return {
       maxBlueScore: s.maxBlueScore,
       tipsCount: s.tipsCount,
@@ -100,6 +102,9 @@ export async function GET(req: Request) {
   const stream = new ReadableStream({
     async start(controller) {
       let closed = false;
+      // Declared before close() can run: the client may disconnect, or the
+      // snapshot may fail, before the poll interval exists.
+      let timer: ReturnType<typeof setInterval> | null = null;
       const send = (event: string, data: unknown) => {
         if (closed) return;
         controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
@@ -111,7 +116,7 @@ export async function GET(req: Request) {
         if (closed) return;
         closed = true;
         activeStreams = Math.max(0, activeStreams - 1); // FUA-EXPLORER-06: release the slot
-        clearInterval(timer);
+        if (timer !== null) clearInterval(timer);
         try {
           controller.close();
         } catch {
@@ -138,9 +143,12 @@ export async function GET(req: Request) {
         return;
       }
 
+      // The client went away while the snapshot was loading: start no poller.
+      if (closed) return;
+
       // --- poll for new heads ---
       let tick = 0;
-      const timer = setInterval(async () => {
+      timer = setInterval(async () => {
         if (closed) return;
         if (Date.now() - startedAt > MAX_STREAM_MS) return close();
         tick += 1;
