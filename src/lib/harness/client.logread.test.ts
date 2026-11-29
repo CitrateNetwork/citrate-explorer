@@ -15,6 +15,10 @@ let server: http.Server;
 let url = "";
 let requests = 0;
 let delayMs = 0;
+// A second node that answers eth_getLogs with [] at once: the configured fallback.
+let healthy: http.Server;
+let healthyUrl = "";
+let healthyRequests = 0;
 
 beforeAll(async () => {
   server = http.createServer((req, res) => {
@@ -34,11 +38,27 @@ beforeAll(async () => {
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
   url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  healthy = http.createServer((req, res) => {
+    healthyRequests++;
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const r = JSON.parse(body) as { id: number };
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: r.id, result: [] }));
+    });
+  });
+  await new Promise<void>((r) => healthy.listen(0, "127.0.0.1", () => r()));
+  healthyUrl = `http://127.0.0.1:${(healthy.address() as AddressInfo).port}`;
 });
-afterAll(() => server.close());
+afterAll(() => {
+  server.close();
+  healthy.close();
+});
 beforeEach(() => {
   requests = 0;
   delayMs = 0;
+  healthyRequests = 0;
 });
 
 const read = (c: ReturnType<typeof buildHarnessClient>) => c.getLogs({ address: ADDR, fromBlock: 0n, toBlock: 99n }).catch((e: unknown) => e);
@@ -62,6 +82,29 @@ describe("logReadClient", () => {
     setTimeout(() => ctl.abort(), 50);
     const err = await p;
     expect(err).toBeInstanceOf(Error);
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
+  it("a read signal does not switch off the per-call timeout", async () => {
+    delayMs = 1_500;
+    const ctl = new AbortController();
+    const started = Date.now();
+    const err = await read(logReadClient(ctl.signal, { primary: url, timeout: 200 }));
+    expect(err).toBeInstanceOf(Error);
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
+  it("a hung primary still fails over to the configured fallback within the per-call timeout", async () => {
+    delayMs = 1_500;
+    const ctl = new AbortController();
+    const started = Date.now();
+    const out = await logReadClient(ctl.signal, { primary: url, fallback: healthyUrl, timeout: 200 }).getLogs({
+      address: ADDR,
+      fromBlock: 0n,
+      toBlock: 99n,
+    });
+    expect(out).toEqual([]);
+    expect(healthyRequests).toBe(1);
     expect(Date.now() - started).toBeLessThan(1_000);
   });
 });
