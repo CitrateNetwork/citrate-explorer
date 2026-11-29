@@ -68,4 +68,22 @@ describe("events: recent logs in node-sized pages", () => {
     expect(older.logs.map((l) => l.blockNumber)).toEqual([100n]);
     expect(older.more).toBe(false);
   });
+
+  it("pages smaller when the node advertises a lower limit, keeping newest-first order and the cursor", async () => {
+    const r = memoryReader({
+      head: 3_500n,
+      maxBlockRange: 299,
+      logs: [registeredLog(3_400n), registeredLog(3_100n), registeredLog(2_000n), registeredLog(100n)],
+    });
+    const res = await recentLogs(r, C, { pages: 2 });
+    expect(res.logs.map((l) => l.blockNumber)).toEqual([3_400n, 3_100n, 2_000n]);
+    expect(res.scanned).toEqual({ fromBlock: 1_501n, toBlock: 3_500n });
+    expect(res.more).toBe(true);
+    // Every served window is within the node's limit and the windows tile the range once.
+    const served = r.getLogsCalls.filter(([a, b]) => b - a <= 299n);
+    expect(served.reduce((n, [a, b]) => n + (b - a + 1n), 0n)).toBe(2_000n);
+    const older = await recentLogs(r, C, { pages: 2, before: res.scanned.fromBlock });
+    expect(older.logs.map((l) => l.blockNumber)).toEqual([100n]);
+    expect(older.more).toBe(false);
+  });
 });

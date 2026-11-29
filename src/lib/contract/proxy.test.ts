@@ -120,4 +120,29 @@ describe("proxy: implementation history from Upgraded events", () => {
     expect(h.scanned).toEqual({ fromBlock: 0n, toBlock: 4_200n });
     expect(r.getLogsCalls.every(([a, b]) => b - a + 1n <= 1000n)).toBe(true);
   });
+
+  it("pages smaller when the node advertises a lower limit, keeping newest-first order and the topic filter", async () => {
+    const log = (topic0: Hex, impl: string, block: bigint) => ({
+      address: PROXY,
+      topics: [topic0, word(impl)],
+      data: "0x" as Hex,
+      blockNumber: block,
+      transactionHash: pad("0x1", { size: 32 }),
+      logIndex: 0,
+    });
+    const OTHER_TOPIC = pad("0x99", { size: 32 });
+    const r = memoryReader({
+      head: 4_200n,
+      maxBlockRange: 299,
+      logs: [log(UPGRADED_TOPIC, IMPL_OLD, 120n), log(OTHER_TOPIC, ADMIN, 2_000n), log(UPGRADED_TOPIC, IMPL, 3_900n)],
+    });
+    const h = await implementationHistory(r, PROXY, { fromBlock: 0n, toBlock: 4_200n });
+    expect(h.entries.map((e) => [e.implementation, e.blockNumber])).toEqual([
+      ["0x2222222222222222222222222222222222222222", 3_900n],
+      ["0x3333333333333333333333333333333333333333", 120n],
+    ]);
+    expect(h.scanned).toEqual({ fromBlock: 0n, toBlock: 4_200n });
+    const served = r.getLogsCalls.filter(([a, b]) => b - a <= 299n);
+    expect(served.reduce((n, [a, b]) => n + (b - a + 1n), 0n)).toBe(4_201n);
+  });
 });

@@ -17,6 +17,7 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { createPublicClient, http as httpTransport, pad, type Address, type Hex, type PublicClient } from "viem";
 import { TRANSFER_TOPIC, tokenIdTopic } from "@/lib/citrate/agentSbt";
+import * as paging from "./logPaging";
 import {
   backoffDelayMs,
   classifyLogsError,
@@ -38,6 +39,7 @@ vi.mock("@/lib/harness/client", () => ({
 import { getLogs } from "./ops";
 import { agentTransferLogs } from "./agentSbt";
 import { GET as v1 } from "@/app/api/v1/route";
+import { GET as apiAlias, maxDuration as API_MAX_DURATION_S } from "@/app/api/route";
 
 const ADDR = "0x1111111111111111111111111111111111111111" as Address;
 const hex = (n: bigint) => `0x${n.toString(16)}`;
@@ -51,6 +53,8 @@ type Script = (f: Filter, n: number) => RpcError | unknown[];
 
 const node = {
   head: 5_000n,
+  /** Milliseconds the node waits before answering each request. */
+  delayMs: 0,
   script: (() => []) as Script,
   calls: [] as Array<{ from: bigint; to: bigint }>,
 };
@@ -97,8 +101,14 @@ beforeAll(async () => {
         return Array.isArray(out) ? { jsonrpc: "2.0", id: r.id, result: out } : { jsonrpc: "2.0", id: r.id, error: out };
       };
       const parsed = JSON.parse(body);
-      res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify(Array.isArray(parsed) ? parsed.map(one) : one(parsed)));
+      const answer = JSON.stringify(Array.isArray(parsed) ? parsed.map(one) : one(parsed));
+      const send = () => {
+        if (res.destroyed) return;
+        res.setHeader("content-type", "application/json");
+        res.end(answer);
+      };
+      if (node.delayMs > 0) setTimeout(send, node.delayMs);
+      else send();
     });
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
@@ -111,6 +121,7 @@ afterAll(() => server.close());
 beforeEach(() => {
   node.calls = [];
   node.head = 5_000n;
+  node.delayMs = 0;
   node.script = () => [];
 });
 
@@ -163,6 +174,16 @@ describe("classifyLogsError (by JSON-RPC code, never by message)", () => {
 
   it("-32002 that says data.retryable=false is not retried", async () => {
     expect(classifyLogsError(await errorFor({ code: -32002, message: "x", data: { retryable: false } }))).toBe("fatal");
+  });
+
+  it("-32002 without data.retryable is not retried (the node did not say so)", async () => {
+    expect(classifyLogsError(await errorFor({ code: -32002, message: "resource unavailable" }))).toBe("fatal");
+    expect(classifyLogsError(await errorFor({ code: -32002, message: "resource unavailable", data: { other: 1 } }))).toBe("fatal");
+  });
+
+  it("-32002 with a non-boolean data.retryable is not retried", async () => {
+    expect(classifyLogsError(await errorFor({ code: -32002, message: "x", data: { retryable: "true" } }))).toBe("fatal");
+    expect(classifyLogsError(await errorFor({ code: -32002, message: "x", data: { retryable: 1 } }))).toBe("fatal");
   });
 
   it("-32005 with data.maxBlockRange is a range to split", async () => {
@@ -365,6 +386,51 @@ describe("callers surface 'temporarily unavailable', never a partial or empty an
     const r = await settle(agentTransferLogs({ client: fake.client, address: ADDR }, 7n, 1_000n));
     expect(r.ok).toBe(true);
     if (r.ok) expect(r.value.transfers).toHaveLength(1);
+  });
+
+  it("a sparse 10,000-block read against a one-block node limit stops at the per-read RPC budget", async () => {
+    node.script = (f) => (BigInt(f.toBlock) - BigInt(f.fromBlock) > 0n ? overLimit(f, 0) : []);
+    const r = await settle(getLogs({ address: ADDR, fromBlock: 0n, toBlock: 9_999n }));
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toBeInstanceOf(LogsUnavailableError);
+    // Every upstream call counts: rejected splits, retries and served windows.
+    expect(node.calls.length).toBeLessThanOrEqual(50);
+  }, 60_000);
+
+  it("the call budget is shared by every window and retry of one read", async () => {
+    node.script = () => retryable();
+    const r = await settle(getLogs({ address: ADDR, fromBlock: 0n, toBlock: 9_999n }));
+    expect(r.ok).toBe(false);
+    // One window exhausts its attempts and the read stops; it does not move on to the next window.
+    expect(node.calls.length).toBe(DEFAULT_LOG_RETRY.maxAttempts);
+  });
+
+  it("the default per-read deadline leaves the /api route time to answer", () => {
+    expect(paging.logRetryRuntime.budget.timeoutMs + 5_000).toBeLessThanOrEqual(API_MAX_DURATION_S * 1_000);
+    expect(paging.logRetryRuntime.budget.maxCalls).toBeLessThanOrEqual(50);
+  });
+
+  it("/api alias: slow retryable answers end in a 503 with retry-after before the read deadline", async () => {
+    vi.spyOn(paging.logRetryRuntime, "budget", "get").mockReturnValue({ maxCalls: 50, timeoutMs: 300 });
+    node.delayMs = 250;
+    node.script = () => retryable();
+    const started = Date.now();
+    const p = apiAlias(
+      new Request(`http://x/api?module=logs&action=getLogs&address=${ADDR}&fromBlock=0&toBlock=10`, {
+        headers: { "x-forwarded-for": "10.89.0.7" },
+      }),
+    );
+    const r = await settle(p);
+    const elapsed = Date.now() - started;
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.value.status).toBe(503);
+    expect(r.value.headers.get("retry-after")).not.toBeNull();
+    const body = await r.value.json();
+    expect(body.status).toBe("0");
+    expect(body.result).toBeNull();
+    // Five 250 ms answers would take 1,250 ms; the deadline answers well before that.
+    expect(elapsed).toBeLessThan(900);
   });
 
   async function v1Get(q: Record<string, string>) {
