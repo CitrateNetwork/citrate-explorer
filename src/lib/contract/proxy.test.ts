@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { pad, type Hex } from "viem";
 import { memoryReader } from "./testReader.testutil";
+import { pageLogs } from "@/lib/harness/logPaging";
 import {
   EIP1822_PROXIABLE_SLOT,
   EIP1967_ADMIN_SLOT,
@@ -9,7 +10,6 @@ import {
   UPGRADED_TOPIC,
   detectProxy,
   implementationHistory,
-  pageRanges,
   parseMinimalProxy,
 } from "./proxy";
 
@@ -93,13 +93,18 @@ describe("proxy: storage-slot proxies", () => {
 });
 
 describe("proxy: implementation history from Upgraded events", () => {
-  it("splits a range into node-sized pages, newest first", () => {
-    expect(pageRanges(0n, 2499n, 1000n)).toEqual([
+  it("splits a range into node-sized pages, newest first", async () => {
+    const windows = async (from: bigint, to: bigint) => {
+      const out: Array<[bigint, bigint]> = [];
+      for await (const p of pageLogs(async () => [], from, to, { chunk: 1000n, order: "desc" })) out.push([p.fromBlock, p.toBlock]);
+      return out;
+    };
+    expect(await windows(0n, 2499n)).toEqual([
       [1500n, 2499n],
       [500n, 1499n],
       [0n, 499n],
     ]);
-    expect(pageRanges(10n, 5n, 1000n)).toEqual([]);
+    expect(await windows(10n, 5n)).toEqual([]);
   });
 
   it("reads Upgraded logs page by page and returns newest first", async () => {
@@ -119,5 +124,37 @@ describe("proxy: implementation history from Upgraded events", () => {
     ]);
     expect(h.scanned).toEqual({ fromBlock: 0n, toBlock: 4_200n });
     expect(r.getLogsCalls.every(([a, b]) => b - a + 1n <= 1000n)).toBe(true);
+  });
+
+  it("pages smaller when the node advertises a lower limit, keeping newest-first order and the topic filter", async () => {
+    const log = (topic0: Hex, impl: string, block: bigint) => ({
+      address: PROXY,
+      topics: [topic0, word(impl)],
+      data: "0x" as Hex,
+      blockNumber: block,
+      transactionHash: pad("0x1", { size: 32 }),
+      logIndex: 0,
+    });
+    const OTHER_TOPIC = pad("0x99", { size: 32 });
+    const r = memoryReader({
+      head: 4_200n,
+      maxBlockRange: 299,
+      logs: [log(UPGRADED_TOPIC, IMPL_OLD, 120n), log(OTHER_TOPIC, ADMIN, 2_000n), log(UPGRADED_TOPIC, IMPL, 3_900n)],
+    });
+    const h = await implementationHistory(r, PROXY, { fromBlock: 0n, toBlock: 4_200n });
+    expect(h.entries.map((e) => [e.implementation, e.blockNumber])).toEqual([
+      ["0x2222222222222222222222222222222222222222", 3_900n],
+      ["0x3333333333333333333333333333333333333333", 120n],
+    ]);
+    expect(h.scanned).toEqual({ fromBlock: 0n, toBlock: 4_200n });
+    const served = r.getLogsCalls.filter(([a, b]) => b - a <= 299n);
+    expect(served.reduce((n, [a, b]) => n + (b - a + 1n), 0n)).toBe(4_201n);
+  });
+
+  it("a node limit too small for the read budget reports exactly the newest blocks it read", async () => {
+    const r = memoryReader({ head: 10_000n, maxBlockRange: 49, logs: [] });
+    const h = await implementationHistory(r, PROXY, { fromBlock: 0n, toBlock: 9_999n });
+    expect(h.entries).toEqual([]);
+    expect(h.scanned).toEqual({ fromBlock: 7_550n, toBlock: 9_999n });
   });
 });
