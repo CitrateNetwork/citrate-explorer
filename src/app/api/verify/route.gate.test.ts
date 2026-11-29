@@ -4,6 +4,11 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 // client hop (not a raw header the caller sets), and the global compile gate's
 // verdict must be honoured and its slot always given back. The compiler is
 // replaced by a controllable stub so the test can hold compiles "in flight".
+// Hermetic: no shared rate-limit / compile-gate store, whatever the shell has set.
+// The limiter reads these at import, so they are cleared before any import.
+vi.hoisted(() => {
+  for (const k of ["UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN", "KV_REST_API_URL", "KV_REST_API_TOKEN"]) process.env[k] = "";
+});
 const inflight: Array<{ resolve: () => void; reject: (e: Error) => void }> = [];
 const mode = { autoResolve: false };
 vi.mock("@/lib/verify", () => ({

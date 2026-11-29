@@ -6,6 +6,8 @@ import { describe, it, expect, vi } from "vitest";
 // the test controls, so opened streams stay "live" until released.
 vi.hoisted(() => {
   process.env.CITRATE_DAG_MAX_STREAMS = "2";
+  // Hermetic: no shared rate-limit store, whatever the shell has set (read at import).
+  for (const k of ["UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN", "KV_REST_API_URL", "KV_REST_API_TOKEN"]) process.env[k] = "";
 });
 const pending: Array<(e: Error) => void> = [];
 const mode = { hold: true };
