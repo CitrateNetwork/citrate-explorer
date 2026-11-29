@@ -34,9 +34,10 @@ describe("getLogs tool schema", () => {
     expect(schema().safeParse({ address: ADDR, toBlock: 10 }).success).toBe(false);
   });
 
-  it("refuses negative, fractional and tag-string blocks", () => {
-    expect(schema().safeParse({ address: ADDR, fromBlock: -1, toBlock: 10 }).success).toBe(false);
-    expect(schema().safeParse({ address: ADDR, fromBlock: 0.5, toBlock: 10 }).success).toBe(false);
-    expect(schema().safeParse({ address: ADDR, fromBlock: "earliest", toBlock: "latest" }).success).toBe(false);
+  it("refuses negative, fractional and tag-string blocks, on each endpoint on its own", () => {
+    for (const bad of [-1, 0.5, "earliest", "latest"]) {
+      expect(schema().safeParse({ address: ADDR, fromBlock: bad, toBlock: 10 }).success).toBe(false);
+      expect(schema().safeParse({ address: ADDR, fromBlock: 0, toBlock: bad }).success).toBe(false);
+    }
   });
 });

@@ -13,9 +13,9 @@
  * controls below prove it fires.
  */
 import { describe, it, expect } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { load } from "js-yaml";
 
 export interface Hit {
@@ -51,26 +51,66 @@ export function runScriptInterpolations(yaml: string): Hit[] {
 const GITHUB = join(process.cwd(), ".github");
 const WORKFLOWS = join(GITHUB, "workflows");
 
-/** Workflow files plus every local composite action manifest (action.yml / action.yaml) under .github. */
-export function workflowAndActionFiles(root: string): string[] {
+/** Regular files only: a symbolic link is never followed out of the checkout. */
+const isFile = (p: string) => existsSync(p) && lstatSync(p).isFile();
+const isDir = (p: string) => existsSync(p) && lstatSync(p).isDirectory();
+
+/** The local actions (`uses: ./path`) a parsed workflow or action refers to, as repo-relative dirs. */
+export function localActionRefs(yaml: string): string[] {
   const out: string[] = [];
-  const wf = join(root, "workflows");
-  if (existsSync(wf)) {
-    for (const f of readdirSync(wf)) if (/\.ya?ml$/.test(f)) out.push(join(wf, f));
+  const walk = (node: unknown): void => {
+    if (Array.isArray(node)) return node.forEach(walk);
+    if (node === null || typeof node !== "object") return;
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      if (k === "uses" && typeof v === "string" && v.startsWith("./")) out.push(v.replace(/@.*$/, ""));
+      else walk(v);
+    }
+  };
+  walk(load(yaml));
+  return out;
+}
+
+/**
+ * Workflow files, every composite action manifest (action.yml / action.yaml)
+ * under .github, and every local action a workflow or action calls with
+ * `uses: ./path`, wherever it lives in the checkout. Symbolic links are not
+ * followed, and a referenced path outside `repo` is ignored.
+ */
+export function workflowAndActionFiles(repo: string, github = join(repo, ".github")): string[] {
+  const out = new Set<string>();
+  const wf = join(github, "workflows");
+  if (isDir(wf)) {
+    for (const f of readdirSync(wf)) if (/\.ya?ml$/.test(f) && isFile(join(wf, f))) out.add(join(wf, f));
   }
   const walk = (dir: string) => {
     for (const name of readdirSync(dir)) {
       const p = join(dir, name);
-      if (statSync(p).isDirectory()) walk(p);
-      else if (/^action\.ya?ml$/.test(name)) out.push(p);
+      if (isDir(p)) walk(p);
+      else if (/^action\.ya?ml$/.test(name) && isFile(p)) out.add(p);
     }
   };
-  if (existsSync(root)) walk(root);
-  return [...new Set(out)];
+  if (isDir(github)) walk(github);
+  // Follow local `uses:` references (transitively) to action manifests anywhere in the repo.
+  const queue = [...out];
+  while (queue.length) {
+    const f = queue.pop()!;
+    for (const ref of localActionRefs(readFileSync(f, "utf8"))) {
+      const dir = resolve(repo, ref);
+      if (relative(repo, dir).startsWith("..")) continue;
+      for (const m of ["action.yml", "action.yaml"]) {
+        const p = join(dir, m);
+        if (isFile(p) && !out.has(p)) {
+          out.add(p);
+          queue.push(p);
+        }
+      }
+    }
+  }
+  return [...out];
 }
 
 describe("workflow and composite action run: scripts never interpolate expressions", () => {
-  const files = workflowAndActionFiles(GITHUB);
+  const files = workflowAndActionFiles(process.cwd());
 
   it("finds the workflow directory", () => {
     expect(files.filter((f) => f.startsWith(WORKFLOWS)).length).toBeGreaterThan(0);
@@ -84,23 +124,60 @@ describe("workflow and composite action run: scripts never interpolate expressio
 });
 
 describe("file discovery", () => {
-  it("includes local composite action manifests, not just workflows", () => {
-    const root = mkdtempSync(join(tmpdir(), "gh-"));
+  const action = ["runs:", "  using: composite", "  steps:", "    - shell: bash", "      run: echo ${{ inputs.ref }}"].join("\n");
+
+  function tree(build: (repo: string) => void): string[] {
+    const repo = mkdtempSync(join(tmpdir(), "gh-"));
     try {
-      mkdirSync(join(root, "workflows"));
-      mkdirSync(join(root, "actions", "setup"), { recursive: true });
-      writeFileSync(join(root, "workflows", "ci.yml"), "on: push\n");
-      writeFileSync(join(root, "workflows", "notes.txt"), "");
-      writeFileSync(
-        join(root, "actions", "setup", "action.yml"),
-        ["runs:", "  using: composite", "  steps:", "    - shell: bash", "      run: echo ${{ inputs.ref }}"].join("\n"),
-      );
-      const files = workflowAndActionFiles(root).map((f) => relative(root, f)).sort();
-      expect(files).toEqual([join("actions", "setup", "action.yml"), join("workflows", "ci.yml")]);
-      const action = readFileSync(join(root, "actions", "setup", "action.yml"), "utf8");
-      expect(runScriptInterpolations(action)).toEqual([{ path: "runs.steps[0].run", text: "echo ${{ inputs.ref }}" }]);
+      mkdirSync(join(repo, ".github", "workflows"), { recursive: true });
+      build(repo);
+      return workflowAndActionFiles(repo).map((f) => relative(repo, f)).sort();
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
+    }
+  }
+
+  it("includes composite action manifests under .github, not just workflows", () => {
+    const files = tree((repo) => {
+      writeFileSync(join(repo, ".github", "workflows", "ci.yml"), "on: push\n");
+      writeFileSync(join(repo, ".github", "workflows", "notes.txt"), "");
+      mkdirSync(join(repo, ".github", "actions", "setup"), { recursive: true });
+      writeFileSync(join(repo, ".github", "actions", "setup", "action.yml"), action);
+    });
+    expect(files).toEqual([join(".github", "actions", "setup", "action.yml"), join(".github", "workflows", "ci.yml")]);
+    expect(runScriptInterpolations(action)).toEqual([{ path: "runs.steps[0].run", text: "echo ${{ inputs.ref }}" }]);
+  });
+
+  it("follows a workflow's `uses: ./path` to a local action outside .github", () => {
+    const files = tree((repo) => {
+      writeFileSync(
+        join(repo, ".github", "workflows", "ci.yml"),
+        ["on: push", "jobs:", "  a:", "    runs-on: x", "    steps:", "      - uses: ./tools/setup"].join("\n"),
+      );
+      mkdirSync(join(repo, "tools", "setup"), { recursive: true });
+      writeFileSync(join(repo, "tools", "setup", "action.yaml"), action);
+    });
+    expect(files).toEqual([join(".github", "workflows", "ci.yml"), join("tools", "setup", "action.yaml")]);
+  });
+
+  it("does not follow symbolic links or references outside the checkout", () => {
+    const outside = mkdtempSync(join(tmpdir(), "outside-"));
+    try {
+      writeFileSync(join(outside, "evil.yml"), "on: push\n");
+      mkdirSync(join(outside, "act"));
+      writeFileSync(join(outside, "act", "action.yml"), action);
+      const files = tree((repo) => {
+        symlinkSync(join(outside, "evil.yml"), join(repo, ".github", "workflows", "linked.yml"));
+        symlinkSync(join(outside, "act"), join(repo, ".github", "linked-action"));
+        symlinkSync(join(outside, "missing.yml"), join(repo, ".github", "workflows", "broken.yml"));
+        writeFileSync(
+          join(repo, ".github", "workflows", "ci.yml"),
+          ["on: push", "jobs:", "  a:", "    runs-on: x", "    steps:", `      - uses: ./../${relative(tmpdir(), outside)}/act`].join("\n"),
+        );
+      });
+      expect(files).toEqual([join(".github", "workflows", "ci.yml")]);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
     }
   });
 });
