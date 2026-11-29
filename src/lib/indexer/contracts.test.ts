@@ -15,7 +15,6 @@ import {
   type ContractCandidate,
   type CreationReceipt,
 } from "./contracts";
-import { bookLabels } from "./contractLabels";
 
 const ZERO32 = `0x${"0".repeat(64)}` as Hex;
 
@@ -59,15 +58,11 @@ describe("create2Address (EIP-1014)", () => {
   });
 
   it("derives a real chain-40204 Arachnid deployment from its tx input", () => {
-    // MembershipStakeVault: provenance-ledger CREATE2 tx; the receipt has no contractAddress.
+    // MembershipStakeVault on the retired r1005 network (its provenance-ledger
+    // CREATE2 tx); the receipt has no contractAddress.
     expect(fixture.tx.to).toBe(ARACHNID_FACTORY);
     expect(fixture.receipt.contractAddress).toBeNull();
     expect(arachnidDeployAddress(fixture.tx.input)).toBe(fixture.expectedAddress.toLowerCase());
-    // …and the vendored book + provenance agree on the name and the tx.
-    const label = bookLabels().find((l) => l.address === fixture.expectedAddress.toLowerCase());
-    expect(label?.name).toBe("MembershipStakeVault");
-    expect(label?.creationTx).toBe(fixture.tx.hash.toLowerCase());
-    expect(label?.kind).toBe("CREATE2");
   });
 });
 

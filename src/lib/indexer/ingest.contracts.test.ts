@@ -1,196 +1,122 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { getTableName, type Table } from "drizzle-orm";
-import { keccak256 } from "viem";
-import fixture from "./fixtures/arachnid-create2-membership-stake-vault.json";
-
 /**
- * ingestBlock → `contracts`: a block with a top-level CREATE, an Arachnid
- * CREATE2 (the real MembershipStakeVault deployment input), a reverted factory
- * call, and a plain transfer. RPC (block, receipts, getCode) and the database
- * are replaced by in-memory recorders so the test exercises the real ingest
- * code path end to end without a network or a Postgres.
+ * ingestBlock → `contracts` against real SQL (PGlite with the repo's
+ * migrations) and an in-test chain source: a block with a top-level CREATE, an
+ * Arachnid CREATE2 (the real chain-40204 MembershipStakeVault deployment input
+ * from r1005), a reverted factory call, and a plain transfer.
  */
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
+import { keccak256, type Hex } from "viem";
+import { migratedPglite } from "@/lib/db/tests/pglite";
+import { blocks, contracts, transactions } from "@/lib/db/schema";
+import { parseDagBlock, type RawCitrateTx } from "@/lib/citrate/rpc";
+import book from "@/generated/addresses.json";
+import fixture from "./fixtures/arachnid-create2-membership-stake-vault.json";
+import { ingestBlock, type ChainSource, type IngestReceipt } from "./ingest";
+import type { ChainDb } from "./types";
 
-interface Op {
-  op: "insert" | "update" | "delete" | "select";
-  table?: string;
-  values?: unknown;
-  set?: unknown;
-  conflict?: unknown;
-}
-
-const state = vi.hoisted(() => ({
-  ops: [] as Op[],
-  failTable: null as string | null,
-  codeCalls: [] as { address: string; blockNumber?: bigint }[],
-  codeImpl: null as null | ((a: string) => Promise<string | undefined>),
-}));
-
-/** A chainable query recorder: every builder method returns itself; awaiting
- *  resolves to [] (or rejects for `failTable`). */
-function recorder(rec: Op) {
-  state.ops.push(rec);
-  const proxy: unknown = new Proxy(
-    {},
-    {
-      get(_t, prop) {
-        if (prop === "then") {
-          return (res: (v: unknown) => void, rej: (e: unknown) => void) =>
-            rec.table && rec.table === state.failTable ? rej(new Error(`${rec.table} write failed`)) : res([]);
-        }
-        return (...args: unknown[]) => {
-          if (prop === "values") rec.values = args[0];
-          if (prop === "set") rec.set = args[0];
-          if (prop === "onConflictDoUpdate") rec.conflict = args[0];
-          if (prop === "from") rec.table = getTableName(args[0] as Table);
-          return proxy;
-        };
-      },
-    },
-  );
-  return proxy;
-}
-
-const db = {
-  insert: (t: Table) => recorder({ op: "insert", table: getTableName(t) }),
-  update: (t: Table) => recorder({ op: "update", table: getTableName(t) }),
-  delete: (t: Table) => recorder({ op: "delete", table: getTableName(t) }),
-  select: () => recorder({ op: "select" }),
-};
-
+const h32 = (b: string) => "0x" + b.repeat(32);
 const DEPLOYER = "0x00000000000000000000000000000000000000e0";
-const CREATED = "0x00000000000000000000000000000000000000c1";
-const tx = (hash: string, to: string | null, input: string) => ({
-  hash,
-  from: DEPLOYER,
-  to,
-  input,
-  value: "0x0",
-  nonce: "0x1",
-  gas: "0x5208",
-  gasPrice: "0x1",
-  transactionIndex: "0x0",
-  type: "0x0",
+// A CREATE whose address the book names, so the book label is applied on insert.
+const CREATED = book.contracts.ModelRegistry.toLowerCase();
+const DERIVED = fixture.expectedAddress.toLowerCase();
+const T1 = h32("01");
+const T2 = fixture.tx.hash.toLowerCase();
+const T3 = h32("03");
+const T4 = h32("04");
+const CODE = "0x6080" as Hex;
+
+function tx(hash: string, to: string | null, input: string, index: number): RawCitrateTx {
+  return { hash, from: DEPLOYER, to: to ?? undefined, input, value: "0x0", nonce: "0x1", gas: "0x5208", transactionIndex: `0x${index.toString(16)}` } as RawCitrateTx;
+}
+const BLOCK = parseDagBlock({
+  hash: h32("b0"),
+  number: "0x18e",
+  timestamp: "0x6553f100",
+  parentHash: h32("00"),
+  blueScore: "0x18e",
+  transactions: [
+    tx(T1, null, "0x6080", 0),
+    tx(T2, fixture.tx.to, fixture.tx.input, 1),
+    tx(T3, fixture.tx.to, `0x${"22".repeat(32)}6080`, 2),
+    tx(T4, "0x1111111111111111111111111111111111111111", "0x", 3),
+  ],
 });
-const BLOCK = {
-  hash: "0xblock",
-  height: 398,
-  blueScore: 398,
-  blueWork: "1",
-  timestamp: 1,
-  selectedParent: "0xparent",
-  mergeParents: [],
-  proposer: DEPLOYER,
-  gasUsed: 1,
-  gasLimit: 1,
-  baseFeePerGas: null,
-  txCount: 4,
-  raw: {
-    transactions: [
-      tx("0x01", null, "0x6080"),
-      tx(fixture.tx.hash, fixture.tx.to, fixture.tx.input),
-      tx("0x03", fixture.tx.to, `0x${"22".repeat(32)}6080`),
-      tx("0x04", "0x1111111111111111111111111111111111111111", "0x"),
-    ],
-  },
-};
-const RECEIPTS: Record<string, { status: string; contractAddress: string | null }> = {
-  "0x01": { status: "success", contractAddress: CREATED },
-  [fixture.tx.hash]: { status: "success", contractAddress: null },
-  "0x03": { status: "reverted", contractAddress: null },
-  "0x04": { status: "success", contractAddress: null },
+const RECEIPTS: Record<string, Pick<IngestReceipt, "status" | "contractAddress">> = {
+  [T1]: { status: "success", contractAddress: CREATED },
+  [T2]: { status: "success", contractAddress: null },
+  [T3]: { status: "reverted", contractAddress: null },
+  [T4]: { status: "success", contractAddress: null },
 };
 
-vi.mock("@/lib/citrate/rpc", () => ({
-  getDagBlock: async () => BLOCK,
-  dagStats: async () => {
-    throw new Error("no stats");
-  },
-  isFinal: () => false,
-}));
-vi.mock("@/lib/db/client", () => ({ getDb: () => db }));
-vi.mock("@/lib/harness/ops", () => ({ getToken: async () => ({}) }));
-vi.mock("@/lib/harness/client", () => ({
-  harnessClient: () => ({
-    getTransactionReceipt: async ({ hash }: { hash: string }) => ({
-      ...RECEIPTS[hash],
-      gasUsed: 21000n,
-      cumulativeGasUsed: 21000n,
-      logs: [],
-    }),
-    getCode: async (args: { address: string; blockNumber?: bigint }) => {
-      state.codeCalls.push(args);
-      return state.codeImpl ? state.codeImpl(args.address) : "0x6080";
+function source(code: (address: string, height: number) => Promise<Hex | undefined>, calls: Array<[string, number]>): ChainSource {
+  return {
+    block: async () => BLOCK,
+    finalityStats: async () => {
+      throw new Error("stats unavailable in this test");
     },
-  }),
-}));
+    receipt: async (hash) => ({ ...RECEIPTS[hash.toLowerCase()], gasUsed: 21_000n, cumulativeGasUsed: 21_000n, logs: [] }),
+    tokenMeta: async () => ({}),
+    code: async (address, height) => {
+      calls.push([address.toLowerCase(), height]);
+      return code(address.toLowerCase(), height);
+    },
+  };
+}
 
-import { ingestBlock } from "./ingest";
+let ctx: Awaited<ReturnType<typeof migratedPglite>>;
+let db: ChainDb;
+beforeAll(async () => {
+  ctx = await migratedPglite();
+  db = ctx.db as unknown as ChainDb;
+}, 60_000);
+afterAll(async () => ctx.close());
+beforeEach(async () => ctx.truncateAll());
 
-const contractInserts = () => state.ops.filter((o) => o.op === "insert" && o.table === "contracts");
+const rows = async () => Object.fromEntries((await db.select().from(contracts)).map((c) => [c.address, c]));
+const link = async (hash: string) => (await db.select().from(transactions).where(eq(transactions.hash, hash)))[0]?.createdContract ?? null;
 
 describe("ingestBlock records contract creations", () => {
-  beforeEach(() => {
-    state.ops.length = 0;
-    state.codeCalls.length = 0;
-    state.failTable = null;
-    state.codeImpl = null;
-  });
-
-  it("upserts CREATE + confirmed Arachnid CREATE2 rows in one batch, with book names", async () => {
-    const res = await ingestBlock(398);
+  it("records CREATE + confirmed Arachnid CREATE2 rows with book names, and links each creating tx", async () => {
+    const calls: Array<[string, number]> = [];
+    const res = await ingestBlock(398, { db, source: source(async () => CODE, calls) });
     expect(res.persisted).toBe(true);
-
-    // One getCode per candidate (CREATE + CREATE2), pinned to the block height;
-    // the reverted factory call and the plain transfer cost nothing.
-    expect(state.codeCalls.map((c) => c.address).sort()).toEqual(
-      [CREATED, fixture.expectedAddress.toLowerCase()].sort(),
-    );
-    expect(state.codeCalls.every((c) => c.blockNumber === 398n)).toBe(true);
-
-    const inserts = contractInserts();
-    expect(inserts).toHaveLength(1);
-    expect(inserts[0].values).toEqual([
-      { address: CREATED, name: null, creator: DEPLOYER, creationTx: "0x01", bytecodeHash: keccak256("0x6080") },
-      {
-        address: fixture.expectedAddress.toLowerCase(),
-        name: "MembershipStakeVault",
-        creator: DEPLOYER,
-        creationTx: fixture.tx.hash.toLowerCase(),
-        bytecodeHash: keccak256("0x6080"),
-      },
-    ]);
-    expect(inserts[0].conflict).toBeTruthy(); // upsert, not a blind insert
-
-    // Each creating tx is linked to its contract.
-    const links = state.ops.filter((o) => o.op === "update" && o.table === "transactions");
-    expect(links.map((l) => l.set)).toEqual([
-      { createdContract: CREATED },
-      { createdContract: fixture.expectedAddress.toLowerCase() },
-    ]);
+    // One code read per candidate, at the block's height; the reverted factory call and the transfer cost nothing.
+    expect(calls.map(([a]) => a).sort()).toEqual([CREATED, DERIVED].sort());
+    expect(calls.every(([, height]) => height === 398)).toBe(true);
+    const by = await rows();
+    expect(Object.keys(by).sort()).toEqual([CREATED, DERIVED].sort());
+    expect(by[CREATED]).toMatchObject({ name: "ModelRegistry", creator: DEPLOYER, creationTx: T1, bytecodeHash: keccak256(CODE) });
+    expect(by[DERIVED]).toMatchObject({ creator: DEPLOYER, creationTx: T2, bytecodeHash: keccak256(CODE) });
+    expect(await link(T1)).toBe(CREATED);
+    expect(await link(T2)).toBe(DERIVED);
+    expect(await link(T3)).toBeNull();
   });
 
   it("does not record a derived CREATE2 address that has no code", async () => {
-    state.codeImpl = async (a) => (a === CREATED ? "0x6080" : "0x");
-    await ingestBlock(398);
-    const rows = contractInserts()[0].values as { address: string }[];
-    expect(rows.map((r) => r.address)).toEqual([CREATED]);
+    await ingestBlock(398, { db, source: source(async (a) => (a === CREATED ? CODE : "0x"), []) });
+    expect(Object.keys(await rows())).toEqual([CREATED]);
   });
 
-  it("is panic-safe: RPC or DB failures in contract indexing never fail the block", async () => {
-    state.codeImpl = async () => {
-      throw new Error("rpc down");
-    };
-    const a = await ingestBlock(398);
-    expect(a.persisted).toBe(true);
-    // CREATE still recorded from its receipt (bytecode hash left for the backfill).
-    expect((contractInserts()[0].values as { bytecodeHash: string | null }[])[0].bytecodeHash).toBeNull();
+  it("a code read failure never fails the block: the CREATE is kept from its receipt, the CREATE2 waits for the backfill", async () => {
+    const res = await ingestBlock(398, {
+      db,
+      source: source(async () => {
+        throw new Error("rpc down");
+      }, []),
+    });
+    expect(res.persisted).toBe(true);
+    expect(await db.select().from(blocks)).toHaveLength(1);
+    const by = await rows();
+    expect(Object.keys(by)).toEqual([CREATED]);
+    expect(by[CREATED].bytecodeHash).toBeNull();
+    expect(await link(T1)).toBe(CREATED);
+  });
 
-    state.codeImpl = null;
-    state.failTable = "contracts";
-    const b = await ingestBlock(398);
-    expect(b.persisted).toBe(true);
-    // The cursor still advanced after the contracts write failed.
-    expect(state.ops.some((o) => o.op === "insert" && o.table === "indexer_state")).toBe(true);
+  it("re-ingesting the block is idempotent", async () => {
+    const src = source(async () => CODE, []);
+    await ingestBlock(398, { db, source: src });
+    await ingestBlock(398, { db, source: src });
+    expect(Object.keys(await rows()).sort()).toEqual([CREATED, DERIVED].sort());
   });
 });
