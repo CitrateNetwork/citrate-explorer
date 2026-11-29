@@ -30,10 +30,19 @@ import {
   type RetryPolicy,
 } from "./logPaging";
 
-const fake = vi.hoisted(() => ({ client: null as unknown as PublicClient }));
+const fake = vi.hoisted(() => ({
+  client: null as unknown as PublicClient,
+  logClientSignals: [] as Array<AbortSignal | undefined>,
+  abortable: (() => null) as unknown as (signal?: AbortSignal) => PublicClient,
+}));
 vi.mock("@/lib/harness/client", () => ({
   HARNESS_TIMEOUT_MS: 9_000,
   harnessClient: () => fake.client,
+  // The log reader's client: no transport retries, aborted by the read's signal.
+  logReadClient: (signal?: AbortSignal) => {
+    fake.logClientSignals.push(signal);
+    return fake.abortable(signal);
+  },
 }));
 
 import { getLogs } from "./ops";
@@ -55,6 +64,9 @@ const node = {
   head: 5_000n,
   /** Milliseconds the node waits before answering each request. */
   delayMs: 0,
+  /** HTTP requests the node received, and how many were abandoned by the client before the answer. */
+  httpRequests: 0,
+  aborted: 0,
   script: (() => []) as Script,
   calls: [] as Array<{ from: bigint; to: bigint }>,
 };
@@ -85,10 +97,16 @@ function logAt(block: bigint, tokenId = 7n) {
 }
 
 let server: http.Server;
+let nodeUrl = "";
 beforeAll(async () => {
   delete process.env.DATABASE_URL;
   server = http.createServer((req, res) => {
     let body = "";
+    node.httpRequests++;
+    let answered = false;
+    res.on("close", () => {
+      if (!answered) node.aborted++;
+    });
     req.on("data", (c) => (body += c));
     req.on("end", () => {
       const one = (r: { id: number; method: string; params?: unknown[] }) => {
@@ -104,6 +122,7 @@ beforeAll(async () => {
       const answer = JSON.stringify(Array.isArray(parsed) ? parsed.map(one) : one(parsed));
       const send = () => {
         if (res.destroyed) return;
+        answered = true;
         res.setHeader("content-type", "application/json");
         res.end(answer);
       };
@@ -115,6 +134,11 @@ beforeAll(async () => {
   const port = (server.address() as AddressInfo).port;
   // retryCount 0: the retries under test are the explorer's, not viem's.
   fake.client = createPublicClient({ transport: httpTransport(`http://127.0.0.1:${port}`, { retryCount: 0 }) }) as PublicClient;
+  nodeUrl = `http://127.0.0.1:${port}`;
+  fake.abortable = (signal?: AbortSignal) =>
+    createPublicClient({
+      transport: httpTransport(nodeUrl, { retryCount: 0, fetchOptions: signal ? { signal } : undefined }),
+    }) as PublicClient;
 });
 afterAll(() => server.close());
 
@@ -122,6 +146,9 @@ beforeEach(() => {
   node.calls = [];
   node.head = 5_000n;
   node.delayMs = 0;
+  node.httpRequests = 0;
+  node.aborted = 0;
+  fake.logClientSignals = [];
   node.script = () => [];
 });
 
@@ -431,6 +458,32 @@ describe("callers surface 'temporarily unavailable', never a partial or empty an
     expect(body.result).toBeNull();
     // Five 250 ms answers would take 1,250 ms; the deadline answers well before that.
     expect(elapsed).toBeLessThan(900);
+  });
+
+  it("ops.getLogs reads through the log client with the read's abort signal", async () => {
+    node.script = () => [];
+    await getLogs({ address: ADDR, fromBlock: 0n, toBlock: 10n });
+    expect(fake.logClientSignals).toHaveLength(1);
+    expect(fake.logClientSignals[0]).toBeInstanceOf(AbortSignal);
+  });
+
+  it("the read deadline aborts the request in flight instead of leaving it running", async () => {
+    vi.spyOn(paging.logRetryRuntime, "budget", "get").mockReturnValue({ maxCalls: 50, timeoutMs: 150 });
+    node.delayMs = 1_000;
+    node.script = () => [];
+    const r = await settle(getLogs({ address: ADDR, fromBlock: 0n, toBlock: 10n }));
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect((r.error as LogsUnavailableError).reason).toBe("deadline");
+    await new Promise((done) => setTimeout(done, 100));
+    expect(node.httpRequests).toBe(1);
+    expect(node.aborted).toBe(1);
+  });
+
+  it("/api/v1 proxy eth_getLogs: an over-limit range keeps the node's maxBlockRange", async () => {
+    node.script = (f) => overLimit(f, 99);
+    const res = await v1Get({ module: "proxy", action: "eth_getLogs", params: JSON.stringify([{ address: ADDR, fromBlock: "0x0", toBlock: "0x3e7" }]) });
+    expect(res.body.error.code).toBe(-32005);
+    expect(res.body.error.data).toEqual({ maxBlockRange: 99 });
   });
 
   async function v1Get(q: Record<string, string>) {

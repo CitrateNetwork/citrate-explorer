@@ -24,6 +24,7 @@ const rpc = vi.hoisted(() => ({
 vi.mock("@/lib/harness/client", () => ({
   HARNESS_TIMEOUT_MS: 9_000,
   harnessClient: () => rpc,
+  logReadClient: () => rpc,
 }));
 
 import { GET as v1 } from "@/app/api/v1/route";

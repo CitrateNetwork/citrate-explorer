@@ -86,4 +86,21 @@ describe("events: recent logs in node-sized pages", () => {
     expect(older.logs.map((l) => l.blockNumber)).toEqual([100n]);
     expect(older.more).toBe(false);
   });
+
+  it("a node limit too small for the page budget returns the newest fully read blocks and a cursor to continue", async () => {
+    const r = memoryReader({
+      head: 5_000n,
+      maxBlockRange: 49,
+      logs: [registeredLog(4_990n), registeredLog(2_600n), registeredLog(100n)],
+    });
+    const res = await recentLogs(r, C, { pages: 5 });
+    // 50 upstream calls: one refused 1,000-block window, then 49 windows of 50 blocks.
+    expect(r.getLogsCalls).toHaveLength(50);
+    expect(res.scanned).toEqual({ fromBlock: 2_551n, toBlock: 5_000n });
+    expect(res.logs.map((l) => l.blockNumber)).toEqual([4_990n, 2_600n]);
+    expect(res.more).toBe(true);
+    const older = await recentLogs(r, C, { pages: 5, before: res.scanned.fromBlock });
+    expect(older.scanned.toBlock).toBe(2_550n);
+    expect(older.logs.map((l) => l.blockNumber)).toEqual([100n]);
+  });
 });

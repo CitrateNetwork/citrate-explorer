@@ -150,4 +150,11 @@ describe("proxy: implementation history from Upgraded events", () => {
     const served = r.getLogsCalls.filter(([a, b]) => b - a <= 299n);
     expect(served.reduce((n, [a, b]) => n + (b - a + 1n), 0n)).toBe(4_201n);
   });
+
+  it("a node limit too small for the read budget reports exactly the newest blocks it read", async () => {
+    const r = memoryReader({ head: 10_000n, maxBlockRange: 49, logs: [] });
+    const h = await implementationHistory(r, PROXY, { fromBlock: 0n, toBlock: 9_999n });
+    expect(h.entries).toEqual([]);
+    expect(h.scanned).toEqual({ fromBlock: 7_550n, toBlock: 9_999n });
+  });
 });
