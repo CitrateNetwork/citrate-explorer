@@ -25,8 +25,23 @@ export interface HarnessClientOptions {
   batchSize?: number;
   /** Transport-level retries per call (default 2). The log pager passes 0: it retries itself. */
   retryCount?: number;
-  /** Aborts every HTTP request this client makes (the log pager's read deadline). */
+  /**
+   * Aborts every HTTP request this client makes (the log pager's read deadline).
+   * It is merged with viem's own per-call timeout signal, so the timeout (and a
+   * failover to the fallback URL) still applies.
+   */
   signal?: AbortSignal;
+  /** Per-call timeout in ms (default HARNESS_TIMEOUT_MS). */
+  timeout?: number;
+}
+
+/**
+ * fetch that aborts on either the request's own signal (viem's per-call timeout)
+ * or `extra`. Passing `extra` as fetchOptions.signal instead would REPLACE the
+ * timeout signal in viem's http transport and silently disable the timeout.
+ */
+function fetchWithSignal(extra: AbortSignal): typeof fetch {
+  return (input, init) => fetch(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, extra]) : extra });
 }
 
 /** Builds a read-only client. `harnessClient()` is this with the env config. */
@@ -38,7 +53,8 @@ export function buildHarnessClient(o: HarnessClientOptions = {}): PublicClient {
     ...TRANSPORT_OPTS,
     batch,
     ...(o.retryCount !== undefined ? { retryCount: Math.max(0, Math.floor(o.retryCount)) } : {}),
-    ...(o.signal ? { fetchOptions: { signal: o.signal } } : {}),
+    ...(o.timeout !== undefined ? { timeout: Math.max(1, Math.floor(o.timeout)) } : {}),
+    ...(o.signal ? { fetchFn: fetchWithSignal(o.signal) } : {}),
   };
   const transport = fallbackUrl
     ? fallback([http(primary, opts), http(fallbackUrl, opts)], {
