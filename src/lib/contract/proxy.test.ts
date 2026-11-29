@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { pad, type Hex } from "viem";
 import { memoryReader } from "./testReader.testutil";
+import { pageLogs } from "@/lib/harness/logPaging";
 import {
   EIP1822_PROXIABLE_SLOT,
   EIP1967_ADMIN_SLOT,
@@ -9,7 +10,6 @@ import {
   UPGRADED_TOPIC,
   detectProxy,
   implementationHistory,
-  pageRanges,
   parseMinimalProxy,
 } from "./proxy";
 
@@ -93,13 +93,18 @@ describe("proxy: storage-slot proxies", () => {
 });
 
 describe("proxy: implementation history from Upgraded events", () => {
-  it("splits a range into node-sized pages, newest first", () => {
-    expect(pageRanges(0n, 2499n, 1000n)).toEqual([
+  it("splits a range into node-sized pages, newest first", async () => {
+    const windows = async (from: bigint, to: bigint) => {
+      const out: Array<[bigint, bigint]> = [];
+      for await (const p of pageLogs(async () => [], from, to, { chunk: 1000n, order: "desc" })) out.push([p.fromBlock, p.toBlock]);
+      return out;
+    };
+    expect(await windows(0n, 2499n)).toEqual([
       [1500n, 2499n],
       [500n, 1499n],
       [0n, 499n],
     ]);
-    expect(pageRanges(10n, 5n, 1000n)).toEqual([]);
+    expect(await windows(10n, 5n)).toEqual([]);
   });
 
   it("reads Upgraded logs page by page and returns newest first", async () => {

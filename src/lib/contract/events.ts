@@ -7,8 +7,8 @@
  */
 import { decodeEventLog, getAddress, toEventSelector, type Abi, type AbiEvent, type Hex } from "viem";
 import { formatValue } from "./abiForm";
-import { pageRanges, LOG_PAGE_SPAN } from "./proxy";
-import { withLogsRetry } from "@/lib/harness/logPaging";
+import { LOG_PAGE_SPAN } from "./proxy";
+import { pageLogs } from "@/lib/harness/logPaging";
 import { canonicalSignature, lookupEvent } from "./signatures";
 import type { ChainReader, RawLog } from "./types";
 
@@ -74,10 +74,15 @@ export async function recentLogs(
   const fromBlock = lowest > 0n ? lowest : 0n;
   const a = getAddress(address);
   const logs: RawLog[] = [];
-  for (const [lo, hi] of pageRanges(fromBlock, toBlock)) {
-    // A retryable -32002 retries the same window; an exhausted retry rejects the
-    // read (LogsUnavailableError) rather than returning a history with a gap.
-    const page = await withLogsRetry(() => reader.getLogs({ address: a, fromBlock: lo, toBlock: hi }), lo, hi);
+  // Newest window first. A retryable -32002 retries the same window, a window
+  // over the node's advertised limit is paged smaller, and a read the node
+  // cannot serve rejects (LogsUnavailableError) rather than returning a gap.
+  const windows = pageLogs((lo, hi) => reader.getLogs({ address: a, fromBlock: lo, toBlock: hi }), fromBlock, toBlock, {
+    chunk: LOG_PAGE_SPAN,
+    order: "desc",
+  });
+  for await (const { logs: served } of windows) {
+    const page = [...served];
     page.sort((x, y) => Number((y.blockNumber ?? 0n) - (x.blockNumber ?? 0n)) || (y.logIndex ?? 0) - (x.logIndex ?? 0));
     logs.push(...page);
   }

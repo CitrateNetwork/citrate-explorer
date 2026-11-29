@@ -9,7 +9,7 @@
  */
 import { getAddress, type Address, type Hex } from "viem";
 import type { ChainReader } from "./types";
-import { withLogsRetry } from "@/lib/harness/logPaging";
+import { pageLogs } from "@/lib/harness/logPaging";
 
 /** bytes32(uint256(keccak256("eip1967.proxy.implementation")) - 1) */
 export const EIP1967_IMPLEMENTATION_SLOT: Hex = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
@@ -112,17 +112,6 @@ export async function detectProxy(reader: ChainReader, address: string): Promise
   return null;
 }
 
-/** Inclusive [from, to] ranges of at most `span` blocks, newest first. */
-export function pageRanges(fromBlock: bigint, toBlock: bigint, span: bigint = LOG_PAGE_SPAN): Array<[bigint, bigint]> {
-  const out: Array<[bigint, bigint]> = [];
-  for (let hi = toBlock; hi >= fromBlock; hi -= span) {
-    const lo = hi - span + 1n > fromBlock ? hi - span + 1n : fromBlock;
-    out.push([lo, hi]);
-    if (lo === fromBlock) break;
-  }
-  return out;
-}
-
 export interface ImplementationChange {
   event: "Upgraded" | "BeaconUpgraded";
   /** The new implementation (or beacon, for BeaconUpgraded). */
@@ -143,14 +132,16 @@ export async function implementationHistory(
 ): Promise<{ entries: ImplementationChange[]; scanned: { fromBlock: bigint; toBlock: bigint } }> {
   const a = getAddress(address);
   const entries: ImplementationChange[] = [];
-  for (const [lo, hi] of pageRanges(range.fromBlock, range.toBlock)) {
-    // A retryable -32002 retries the same window; an exhausted retry rejects the
-    // read (LogsUnavailableError) rather than returning a history with a gap.
-    const logs = await withLogsRetry(
-      () => reader.getLogs({ address: a, fromBlock: lo, toBlock: hi, topics: [[UPGRADED_TOPIC, BEACON_UPGRADED_TOPIC]] }),
-      lo,
-      hi,
-    );
+  // Newest window first. A retryable -32002 retries the same window, a window
+  // over the node's advertised limit is paged smaller, and a read the node
+  // cannot serve rejects (LogsUnavailableError) rather than returning a gap.
+  const pages = pageLogs(
+    (lo, hi) => reader.getLogs({ address: a, fromBlock: lo, toBlock: hi, topics: [[UPGRADED_TOPIC, BEACON_UPGRADED_TOPIC]] }),
+    range.fromBlock,
+    range.toBlock,
+    { chunk: LOG_PAGE_SPAN, order: "desc" },
+  );
+  for await (const { logs } of pages) {
     const page: ImplementationChange[] = [];
     for (const l of logs) {
       const t0 = l.topics[0]?.toLowerCase();

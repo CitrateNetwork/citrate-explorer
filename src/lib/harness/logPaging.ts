@@ -14,7 +14,13 @@
  * not a range error, so it is neither split nor retried here.
  *
  * Errors are classified by the JSON-RPC error CODE and its structured `data`,
- * never by message text (a message is for humans and changes freely).
+ * never by message text (a message is for humans and changes freely). A -32002
+ * is retried only when the node marks it `data.retryable: true`.
+ *
+ * Every logical read has one budget ({@link LogReadBudget}) shared by all of
+ * its windows, splits and retries: a cap on upstream calls and a deadline. A
+ * node advertising a tiny `maxBlockRange` therefore cannot turn one public read
+ * into thousands of RPC calls, and retries cannot outlive the route.
  *
  * `citrate_getLogs` (`{logs, through}`, `afterBlockHash`, -32001 on a replaced
  * cursor) is not used yet: it ships with citrate-chain#337. Moving the paged
@@ -65,8 +71,9 @@ export function classifyLogsError(err: unknown): LogsErrorClass {
   const info = rpcErrorInfo(err);
   if (!info) return "fatal";
   if (info.code === RPC_RESOURCE_UNAVAILABLE) {
-    // The node marks this retryable; an explicit `retryable: false` is honoured.
-    return dataField(info.data, "retryable") === false ? "fatal" : "retryable";
+    // Retried only on the node's explicit marker: a bare or malformed -32002 (for
+    // example from an upstream proxy) establishes neither "indexing" nor "retry".
+    return dataField(info.data, "retryable") === true ? "retryable" : "fatal";
   }
   if (info.code === RPC_LIMIT_EXCEEDED) {
     const max = dataField(info.data, "maxBlockRange");
@@ -86,10 +93,47 @@ export interface RetryPolicy {
   random?: () => number;
 }
 
-/** The real-time sleep the default policy uses (a seam so tests don't wait). */
+/**
+ * One logical read's upstream budget, shared by every window, split and retry.
+ * `maxCalls` counts every eth_getLogs call made (served, refused as over-limit,
+ * or retried). `timeoutMs` is the wall-clock deadline for the whole read; each
+ * call is bounded by the time left, and a back-off that would cross it is not
+ * slept.
+ */
+export interface LogReadBudget {
+  maxCalls: number;
+  timeoutMs: number;
+}
+
+/**
+ * 50 calls is the old worst case of a 10,000-block read (10 windows of 1,000)
+ * with every window retried 5 times. 20 s leaves the 30 s `/api` route
+ * (`src/app/api/route.ts` maxDuration) time to answer with a 503.
+ */
+export const DEFAULT_LOG_BUDGET: Readonly<LogReadBudget> = Object.freeze({ maxCalls: 50, timeoutMs: 20_000 });
+
+/** Real-time seams the default policy uses (so tests neither wait nor depend on the clock). */
 export const logRetryRuntime = {
   sleep: (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms)),
+  now: (): number => Date.now(),
+  get budget(): LogReadBudget {
+    return DEFAULT_LOG_BUDGET;
+  },
 };
+
+/** The spend of one logical read against its {@link LogReadBudget}. */
+export class LogReadTracker {
+  calls = 0;
+  readonly maxCalls: number;
+  readonly deadline: number;
+  constructor(budget: LogReadBudget = logRetryRuntime.budget) {
+    this.maxCalls = Math.max(1, Math.floor(budget.maxCalls));
+    this.deadline = logRetryRuntime.now() + Math.max(0, budget.timeoutMs);
+  }
+  remainingMs(): number {
+    return this.deadline - logRetryRuntime.now();
+  }
+}
 
 /**
  * Worst case per window: 150 + 300 + 600 + 1,200 ms of back-off over 5 attempts
@@ -110,7 +154,20 @@ export function backoffDelayMs(attempt: number, policy: RetryPolicy, random: () 
 }
 
 /**
- * The node could not serve a window within the retry budget. A PublicError: the
+ * Why a read gave up: the node kept answering retryable -32002 ("indexing"),
+ * the read spent its upstream call budget ("budget"), or its deadline passed
+ * ("deadline").
+ */
+export type LogsUnavailableReason = "indexing" | "budget" | "deadline";
+
+const UNAVAILABLE_WHY: Record<LogsUnavailableReason, string> = {
+  indexing: "the node is still indexing them",
+  budget: "the node serves smaller ranges than this read can page within one request; narrow the range",
+  deadline: "the node did not answer in time",
+};
+
+/**
+ * The node could not serve a window within the read's budget. A PublicError: the
  * caller is told the read failed and to retry, never handed "no logs".
  */
 export class LogsUnavailableError extends PublicError {
@@ -119,31 +176,58 @@ export class LogsUnavailableError extends PublicError {
     readonly fromBlock: bigint | null,
     readonly toBlock: bigint | null,
     readonly attempts: number,
+    readonly reason: LogsUnavailableReason = "indexing",
   ) {
     const range = fromBlock !== null && toBlock !== null ? ` for blocks ${fromBlock}-${toBlock}` : "";
-    super(`event logs${range} are temporarily unavailable (the node is still indexing them); retry shortly`);
+    super(`event logs${range} are temporarily unavailable (${UNAVAILABLE_WHY[reason]}); retry shortly`);
     this.name = "LogsUnavailableError";
   }
 }
 
-/** Run one eth_getLogs call, retrying only a retryable -32002, at most `maxAttempts` times. */
+const DEADLINE = Symbol("log read deadline");
+
+/** `p`, or the DEADLINE marker if `ms` passes first. The timer never outlives the race. */
+function within<T>(p: Promise<T>, ms: number): Promise<T | typeof DEADLINE> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<typeof DEADLINE>((resolve) => {
+    timer = setTimeout(() => resolve(DEADLINE), Math.max(0, ms));
+  });
+  return Promise.race([p, expired]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Run one eth_getLogs call, retrying only a retryable -32002, at most
+ * `maxAttempts` times, within `tracker`'s call budget and deadline (a fresh
+ * default budget when none is shared).
+ */
 export async function withLogsRetry<T>(
   call: () => Promise<T>,
   fromBlock: bigint | null,
   toBlock: bigint | null,
   policy: RetryPolicy = DEFAULT_LOG_RETRY,
+  tracker: LogReadTracker = new LogReadTracker(),
 ): Promise<T> {
   const sleep = policy.sleep ?? logRetryRuntime.sleep;
   const random = policy.random ?? Math.random;
   const maxAttempts = Math.max(1, Math.floor(policy.maxAttempts));
   for (let attempt = 1; ; attempt++) {
+    if (tracker.calls >= tracker.maxCalls) throw new LogsUnavailableError(fromBlock, toBlock, attempt - 1, "budget");
+    const left = tracker.remainingMs();
+    if (left <= 0) throw new LogsUnavailableError(fromBlock, toBlock, attempt - 1, "deadline");
+    tracker.calls++;
+    let out: T | typeof DEADLINE;
     try {
-      return await call();
+      out = await within(call(), left);
     } catch (err) {
       if (classifyLogsError(err) !== "retryable") throw err;
       if (attempt >= maxAttempts) throw new LogsUnavailableError(fromBlock, toBlock, attempt);
-      await sleep(backoffDelayMs(attempt, policy, random));
+      const delay = backoffDelayMs(attempt, policy, random);
+      if (delay >= tracker.remainingMs()) throw new LogsUnavailableError(fromBlock, toBlock, attempt, "deadline");
+      await sleep(delay);
+      continue;
     }
+    if (out === DEADLINE) throw new LogsUnavailableError(fromBlock, toBlock, attempt, "deadline");
+    return out;
   }
 }
 
@@ -156,28 +240,40 @@ export interface LogPage<T> {
 }
 
 /**
- * Pages `[fromBlock, toBlock]` in ascending, contiguous windows of at most
- * `chunk` blocks. Yields a window only once it is fully served, so a consumer
- * that stops on an error never holds a window it believes complete but isn't.
- * A retryable -32002 retries the same window ({@link withLogsRetry}); an
- * over-limit -32005 shrinks the window (to the node's `maxBlockRange` or half,
- * whichever is smaller) and continues from the same block. Any other error
- * propagates.
+ * Pages `[fromBlock, toBlock]` in contiguous windows of at most `chunk` blocks,
+ * ascending (default) or newest first (`order: "desc"`). Yields a window only
+ * once it is fully served, so a consumer that stops on an error never holds a
+ * window it believes complete but isn't. A retryable -32002 retries the same
+ * window ({@link withLogsRetry}); an over-limit -32005 shrinks the window (to
+ * the node's `maxBlockRange` or half, whichever is smaller) and continues from
+ * the same block. Any other error propagates. All windows, splits and retries
+ * share one {@link LogReadBudget}; spending it rejects the read with a
+ * LogsUnavailableError.
  */
 export async function* pageLogs<T>(
   fetchPage: FetchLogPage<T>,
   fromBlock: bigint,
   toBlock: bigint,
-  opts: { chunk: bigint; retry?: RetryPolicy },
+  opts: { chunk: bigint; retry?: RetryPolicy; budget?: LogReadBudget; order?: "asc" | "desc" },
 ): AsyncGenerator<LogPage<T>> {
+  const tracker = new LogReadTracker(opts.budget ?? logRetryRuntime.budget);
+  const desc = opts.order === "desc";
   let span = opts.chunk > 0n ? opts.chunk : 1n;
-  let from = fromBlock;
-  while (from <= toBlock) {
-    const end = from + span - 1n;
-    const to = end < toBlock ? end : toBlock;
+  let lo = fromBlock;
+  let hi = toBlock;
+  while (lo <= hi) {
+    let from: bigint;
+    let to: bigint;
+    if (desc) {
+      to = hi;
+      from = hi - span + 1n > lo ? hi - span + 1n : lo;
+    } else {
+      from = lo;
+      to = lo + span - 1n < hi ? lo + span - 1n : hi;
+    }
     let logs: readonly T[];
     try {
-      logs = await withLogsRetry(() => fetchPage(from, to), from, to, opts.retry);
+      logs = await withLogsRetry(() => fetchPage(from, to), from, to, opts.retry, tracker);
     } catch (err) {
       const width = to - from + 1n;
       if (classifyLogsError(err) !== "range-too-large" || width <= 1n) throw err;
@@ -188,6 +284,7 @@ export async function* pageLogs<T>(
       continue;
     }
     yield { fromBlock: from, toBlock: to, logs };
-    from = to + 1n;
+    if (desc) hi = from - 1n;
+    else lo = to + 1n;
   }
 }
