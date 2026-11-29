@@ -9,7 +9,7 @@
  */
 import { getAddress, type Address, type Hex } from "viem";
 import type { ChainReader } from "./types";
-import { pageLogs } from "@/lib/harness/logPaging";
+import { pageLogs, scanNewestFirst } from "@/lib/harness/logPaging";
 
 /** bytes32(uint256(keccak256("eip1967.proxy.implementation")) - 1) */
 export const EIP1967_IMPLEMENTATION_SLOT: Hex = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
@@ -122,7 +122,8 @@ export interface ImplementationChange {
 
 /**
  * Upgrade history from events in [fromBlock, toBlock], newest first. Ranges are
- * paged to the node's cap; `scanned` says exactly which blocks were read, since a
+ * paged to the node's cap; `scanned` says exactly which blocks were read (fewer
+ * than requested when the read's budget ran out), since a
  * full-chain scan is the indexer's job (contract_proxies, logs table).
  */
 export async function implementationHistory(
@@ -133,15 +134,17 @@ export async function implementationHistory(
   const a = getAddress(address);
   const entries: ImplementationChange[] = [];
   // Newest window first. A retryable -32002 retries the same window, a window
-  // over the node's advertised limit is paged smaller, and a read the node
+  // over the node's advertised limit is paged smaller, and a window the node
   // cannot serve rejects (LogsUnavailableError) rather than returning a gap.
+  // If the read's call budget or deadline runs out first, the newest blocks
+  // that were fully read are returned and `scanned` says exactly which.
   const pages = pageLogs(
     (lo, hi) => reader.getLogs({ address: a, fromBlock: lo, toBlock: hi, topics: [[UPGRADED_TOPIC, BEACON_UPGRADED_TOPIC]] }),
     range.fromBlock,
     range.toBlock,
     { chunk: LOG_PAGE_SPAN, order: "desc" },
   );
-  for await (const { logs } of pages) {
+  const { scannedFrom } = await scanNewestFirst(pages, range.toBlock, ({ logs }) => {
     const page: ImplementationChange[] = [];
     for (const l of logs) {
       const t0 = l.topics[0]?.toLowerCase();
@@ -151,6 +154,6 @@ export async function implementationHistory(
     }
     page.sort((x, y) => Number((y.blockNumber ?? 0n) - (x.blockNumber ?? 0n)));
     entries.push(...page);
-  }
-  return { entries, scanned: { fromBlock: range.fromBlock, toBlock: range.toBlock } };
+  });
+  return { entries, scanned: { fromBlock: scannedFrom, toBlock: range.toBlock } };
 }

@@ -1,6 +1,6 @@
 import type { Address, Hex } from "viem";
 import { getChainStatus, getAddress, getBalance, getTransaction, getLogs, readContract } from "@/lib/harness/ops";
-import { harnessClient } from "@/lib/harness/client";
+import { harnessClient, logReadClient } from "@/lib/harness/client";
 import { citrateRequest } from "@/lib/citrate/rpc";
 import { guardProxyCall } from "@/lib/harness/allowlist";
 import { erc20Abi } from "@/lib/citrate/abi";
@@ -8,7 +8,16 @@ import { searchTransactions } from "@/lib/indexer/repository";
 import { validateApiKey, extractApiKey, clientIp, INVALID_KEY_MESSAGE } from "@/lib/api/keys";
 import { checkRateLimit } from "@/lib/api/ratelimit";
 import { publicMessage } from "@/lib/api/errors";
-import { classifyLogsError, LogsUnavailableError, RPC_LIMIT_EXCEEDED, RPC_RESOURCE_UNAVAILABLE, withLogsRetry } from "@/lib/harness/logPaging";
+import {
+  classifyLogsError,
+  DEFAULT_LOG_RETRY,
+  LogReadTracker,
+  LogsUnavailableError,
+  RPC_LIMIT_EXCEEDED,
+  RPC_RESOURCE_UNAVAILABLE,
+  rpcErrorInfo,
+  withLogsRetry,
+} from "@/lib/harness/logPaging";
 
 /**
  * Etherscan-compatible REST surface: `/api/v1?module=&action=&...&apikey=`.
@@ -75,14 +84,18 @@ export async function GET(req: Request) {
         const f = guarded.params[0] as { fromBlock?: string; toBlock?: string };
         const from = typeof f?.fromBlock === "string" ? BigInt(f.fromBlock) : null;
         const to = typeof f?.toBlock === "string" ? BigInt(f.toBlock) : null;
+        const tracker = new LogReadTracker();
+        const logs = logReadClient(tracker.signal);
         try {
-          return rpcOk(await withLogsRetry(() => citrateRequest(harnessClient(), action, guarded.params), from, to));
+          return rpcOk(await withLogsRetry(() => citrateRequest(logs, action, guarded.params), from, to, DEFAULT_LOG_RETRY, tracker));
         } catch (err) {
           if (err instanceof LogsUnavailableError) {
             return rpcErr(err.message, RPC_RESOURCE_UNAVAILABLE, { retryable: true }, { status: 503, headers: { "retry-after": LOGS_RETRY_AFTER_S } });
           }
           if (classifyLogsError(err) === "range-too-large") {
-            return rpcErr("eth_getLogs range is over this node's limit; request it in smaller pages", RPC_LIMIT_EXCEEDED);
+            // Keep the node's validated limit, so a client can page (and tell this from a method budget).
+            const max = (rpcErrorInfo(err)?.data as { maxBlockRange: number }).maxBlockRange;
+            return rpcErr("eth_getLogs range is over this node's limit; request it in smaller pages", RPC_LIMIT_EXCEEDED, { maxBlockRange: max });
           }
           throw err;
         }

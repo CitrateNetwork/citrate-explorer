@@ -23,6 +23,10 @@ export interface HarnessClientOptions {
    * (core/api/src/rpc_limits.rs MAX_BATCH_SIZE). Unset or 1 = no batching.
    */
   batchSize?: number;
+  /** Transport-level retries per call (default 2). The log pager passes 0: it retries itself. */
+  retryCount?: number;
+  /** Aborts every HTTP request this client makes (the log pager's read deadline). */
+  signal?: AbortSignal;
 }
 
 /** Builds a read-only client. `harnessClient()` is this with the env config. */
@@ -30,10 +34,15 @@ export function buildHarnessClient(o: HarnessClientOptions = {}): PublicClient {
   const primary = o.primary ?? PRIMARY;
   const fallbackUrl = o.primary === undefined ? FALLBACK : o.fallback;
   const batch = o.batchSize && o.batchSize > 1 ? { batchSize: Math.min(100, o.batchSize), wait: 0 } : false;
-  const opts = { ...TRANSPORT_OPTS, batch };
+  const opts = {
+    ...TRANSPORT_OPTS,
+    batch,
+    ...(o.retryCount !== undefined ? { retryCount: Math.max(0, Math.floor(o.retryCount)) } : {}),
+    ...(o.signal ? { fetchOptions: { signal: o.signal } } : {}),
+  };
   const transport = fallbackUrl
     ? fallback([http(primary, opts), http(fallbackUrl, opts)], {
-        retryCount: 1,
+        retryCount: o.retryCount !== undefined ? 0 : 1,
         rank: false,
       })
     : http(primary, opts);
@@ -47,4 +56,15 @@ export function buildHarnessClient(o: HarnessClientOptions = {}): PublicClient {
  */
 export function harnessClient(): PublicClient {
   return buildHarnessClient();
+}
+
+/**
+ * The client the eth_getLogs pager reads through (src/lib/harness/logPaging.ts).
+ * No transport retries: the pager retries -32002 and splits -32005 itself and
+ * charges every call to one per-read budget, so each budgeted call is one HTTP
+ * request (one per configured URL with a fallback). `signal` is the read's
+ * deadline: aborting it cancels the request in flight. SERVER-ONLY.
+ */
+export function logReadClient(signal?: AbortSignal, o: Omit<HarnessClientOptions, "retryCount" | "signal"> = {}): PublicClient {
+  return buildHarnessClient({ ...o, retryCount: 0, signal });
 }

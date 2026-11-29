@@ -99,8 +99,13 @@ describe("events: recent logs in node-sized pages", () => {
     expect(res.scanned).toEqual({ fromBlock: 2_551n, toBlock: 5_000n });
     expect(res.logs.map((l) => l.blockNumber)).toEqual([4_990n, 2_600n]);
     expect(res.more).toBe(true);
+    // Each older page continues exactly below the last one, until block 0.
     const older = await recentLogs(r, C, { pages: 5, before: res.scanned.fromBlock });
-    expect(older.scanned.toBlock).toBe(2_550n);
-    expect(older.logs.map((l) => l.blockNumber)).toEqual([100n]);
+    expect(older.scanned).toEqual({ fromBlock: 101n, toBlock: 2_550n });
+    expect(older.logs).toEqual([]);
+    const oldest = await recentLogs(r, C, { pages: 5, before: older.scanned.fromBlock });
+    expect(oldest.scanned).toEqual({ fromBlock: 0n, toBlock: 100n });
+    expect(oldest.logs.map((l) => l.blockNumber)).toEqual([100n]);
+    expect(oldest.more).toBe(false);
   });
 });

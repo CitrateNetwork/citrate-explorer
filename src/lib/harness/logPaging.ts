@@ -121,17 +121,29 @@ export const logRetryRuntime = {
   },
 };
 
-/** The spend of one logical read against its {@link LogReadBudget}. */
+/**
+ * The spend of one logical read against its {@link LogReadBudget}. `signal` is
+ * aborted when the read gives up on its deadline, so a client built with it
+ * (logReadClient) cancels the request in flight instead of leaving it running.
+ */
 export class LogReadTracker {
   calls = 0;
   readonly maxCalls: number;
   readonly deadline: number;
+  private readonly ctl = new AbortController();
   constructor(budget: LogReadBudget = logRetryRuntime.budget) {
     this.maxCalls = Math.max(1, Math.floor(budget.maxCalls));
     this.deadline = logRetryRuntime.now() + Math.max(0, budget.timeoutMs);
   }
+  get signal(): AbortSignal {
+    return this.ctl.signal;
+  }
   remainingMs(): number {
     return this.deadline - logRetryRuntime.now();
+  }
+  /** Gives up on the deadline: aborts whatever this read still has in flight. */
+  expire(): void {
+    this.ctl.abort();
   }
 }
 
@@ -213,7 +225,10 @@ export async function withLogsRetry<T>(
   for (let attempt = 1; ; attempt++) {
     if (tracker.calls >= tracker.maxCalls) throw new LogsUnavailableError(fromBlock, toBlock, attempt - 1, "budget");
     const left = tracker.remainingMs();
-    if (left <= 0) throw new LogsUnavailableError(fromBlock, toBlock, attempt - 1, "deadline");
+    if (left <= 0) {
+      tracker.expire();
+      throw new LogsUnavailableError(fromBlock, toBlock, attempt - 1, "deadline");
+    }
     tracker.calls++;
     let out: T | typeof DEADLINE;
     try {
@@ -222,11 +237,17 @@ export async function withLogsRetry<T>(
       if (classifyLogsError(err) !== "retryable") throw err;
       if (attempt >= maxAttempts) throw new LogsUnavailableError(fromBlock, toBlock, attempt);
       const delay = backoffDelayMs(attempt, policy, random);
-      if (delay >= tracker.remainingMs()) throw new LogsUnavailableError(fromBlock, toBlock, attempt, "deadline");
+      if (delay >= tracker.remainingMs()) {
+        tracker.expire();
+        throw new LogsUnavailableError(fromBlock, toBlock, attempt, "deadline");
+      }
       await sleep(delay);
       continue;
     }
-    if (out === DEADLINE) throw new LogsUnavailableError(fromBlock, toBlock, attempt, "deadline");
+    if (out === DEADLINE) {
+      tracker.expire();
+      throw new LogsUnavailableError(fromBlock, toBlock, attempt, "deadline");
+    }
     return out;
   }
 }
@@ -248,15 +269,16 @@ export interface LogPage<T> {
  * the node's `maxBlockRange` or half, whichever is smaller) and continues from
  * the same block. Any other error propagates. All windows, splits and retries
  * share one {@link LogReadBudget}; spending it rejects the read with a
- * LogsUnavailableError.
+ * LogsUnavailableError. Pass `tracker` to share the read's abort signal with
+ * the client the pages are fetched through ({@link LogReadTracker.signal}).
  */
 export async function* pageLogs<T>(
   fetchPage: FetchLogPage<T>,
   fromBlock: bigint,
   toBlock: bigint,
-  opts: { chunk: bigint; retry?: RetryPolicy; budget?: LogReadBudget; order?: "asc" | "desc" },
+  opts: { chunk: bigint; retry?: RetryPolicy; budget?: LogReadBudget; tracker?: LogReadTracker; order?: "asc" | "desc" },
 ): AsyncGenerator<LogPage<T>> {
-  const tracker = new LogReadTracker(opts.budget ?? logRetryRuntime.budget);
+  const tracker = opts.tracker ?? new LogReadTracker(opts.budget ?? logRetryRuntime.budget);
   const desc = opts.order === "desc";
   let span = opts.chunk > 0n ? opts.chunk : 1n;
   let lo = fromBlock;
@@ -286,5 +308,32 @@ export async function* pageLogs<T>(
     yield { fromBlock: from, toBlock: to, logs };
     if (desc) hi = from - 1n;
     else lo = to + 1n;
+  }
+}
+
+/**
+ * Collects a newest-first scan, keeping only the contiguous newest blocks the
+ * node fully served when the read's budget or deadline runs out after at least
+ * one window. `scannedFrom` is the lowest block read (or `toBlock + 1` when
+ * nothing was), so a caller can report an exact range and continue below it.
+ * Any other failure, or one before the first window, propagates.
+ */
+export async function scanNewestFirst<T>(
+  pages: AsyncGenerator<LogPage<T>>,
+  toBlock: bigint,
+  onPage: (page: LogPage<T>) => void,
+): Promise<{ scannedFrom: bigint; complete: boolean }> {
+  let scannedFrom = toBlock + 1n;
+  try {
+    for await (const page of pages) {
+      onPage(page);
+      scannedFrom = page.fromBlock;
+    }
+    return { scannedFrom, complete: true };
+  } catch (err) {
+    if (err instanceof LogsUnavailableError && err.reason !== "indexing" && scannedFrom <= toBlock) {
+      return { scannedFrom, complete: false };
+    }
+    throw err;
   }
 }

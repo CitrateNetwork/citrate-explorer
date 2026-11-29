@@ -7,10 +7,10 @@
  * Data source (Rule 11): live Citrate RPC via {@link harnessClient}.
  */
 import { formatEther, formatGwei, keccak256, parseAbiItem, type Abi, type Address, type Hex } from "viem";
-import { harnessClient } from "./client";
+import { harnessClient, logReadClient } from "./client";
 import { PublicError } from "@/lib/api/errors";
 import { assertLogRange, MAX_LOG_BLOCK_RANGE, MAX_LOG_CHUNK, MAX_LOG_RESULTS } from "./logBounds";
-import { pageLogs } from "./logPaging";
+import { LogReadTracker, pageLogs } from "./logPaging";
 import { isFinalized, type DagStats } from "@/lib/citrate/dag";
 import { sharedDagStats } from "@/lib/citrate/sharedDagStats";
 import { getDagBlock, isFinal } from "@/lib/citrate/rpc";
@@ -254,7 +254,10 @@ export async function getLogs(query: LogQuery): Promise<LogsResult> {
     throw new PublicError("getLogs requires a contract address");
   }
 
-  const c = harnessClient();
+  // One budget per read; its signal aborts the request in flight on the deadline,
+  // and the log client does no transport retries under the pager's own.
+  const tracker = new LogReadTracker();
+  const c = logReadClient(tracker.signal);
   const result: LogsResult["logs"] = [];
   let truncated = false;
   // Retryable -32002 windows are retried, over-limit -32005 windows are paged
@@ -263,7 +266,7 @@ export async function getLogs(query: LogQuery): Promise<LogsResult> {
     (from, to) => c.getLogs({ address: query.address, fromBlock: from, toBlock: to }),
     query.fromBlock,
     query.toBlock,
-    { chunk: MAX_LOG_CHUNK },
+    { chunk: MAX_LOG_CHUNK, tracker },
   );
   for await (const page of pages) {
     for (const l of page.logs) {
