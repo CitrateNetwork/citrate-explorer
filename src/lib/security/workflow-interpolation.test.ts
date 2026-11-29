@@ -103,4 +103,36 @@ describe("scanner negative controls", () => {
     const y = ["  - run: |", "      echo safe", "    env:", "      X: ${{ github.sha }}"].join("\n");
     expect(runScriptInterpolations(y)).toEqual([]);
   });
+
+  it("flags a step whose run key is quoted", () => {
+    const y = [
+      "steps:",
+      '  - "run": echo ${{ github.head_ref }}',
+      "  - 'run': |",
+      "      echo ${{ github.event.pull_request.title }}",
+    ].join("\n");
+    expect(runScriptInterpolations(y).map((h) => h.text)).toEqual([
+      "echo ${{ github.head_ref }}",
+      "echo ${{ github.event.pull_request.title }}",
+    ]);
+  });
+
+  it("flags an expression after a ' #' inside a quoted inline run value", () => {
+    const y = [
+      "steps:",
+      '  - run: "echo start #not-a-comment ${{ github.head_ref }}"',
+      "  - run: 'echo start #not-a-comment ${{ github.head_ref }}'",
+    ].join("\n");
+    expect(runScriptInterpolations(y)).toHaveLength(2);
+  });
+
+  it("flags a run value in a flow mapping", () => {
+    const y = ["steps:", "  - { name: x, run: 'echo ${{ github.head_ref }}' }"].join("\n");
+    expect(runScriptInterpolations(y)).toHaveLength(1);
+  });
+
+  it("ignores a real trailing comment that holds the expression", () => {
+    const y = ["steps:", "  - run: echo safe # see ${{ github.sha }}"].join("\n");
+    expect(runScriptInterpolations(y)).toEqual([]);
+  });
 });
