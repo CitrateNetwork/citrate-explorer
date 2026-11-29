@@ -6,13 +6,13 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { eq, inArray } from "drizzle-orm";
 import { migratedPglite } from "@/lib/db/tests/pglite";
-import { contracts, receipts, transactions } from "@/lib/db/schema";
+import { blocks, contracts, indexerState, receipts, transactions } from "@/lib/db/schema";
 import { keccak256 } from "viem";
 import type { ChainDb } from "./types";
 import { ARACHNID_FACTORY, arachnidDeployAddress, upsertContracts } from "./contracts";
-import { seedBookLabels, type BookLabel } from "./contractLabels";
+import { bookMatchesIndex, seedBookLabels, type BookLabel } from "./contractLabels";
 import { searchContracts } from "./contractSearch";
-import { backfillCreations, type BackfillCursor, type BackfillRpc } from "./contractBackfill";
+import { backfillCreations, BackfillRefused, type BackfillCursor, type BackfillRpc } from "./contractBackfill";
 
 const P = "0x00000000000000000000000000000000000ffc";
 const A = `${P}a1`;
@@ -22,6 +22,7 @@ const DEPLOYER = "0x00000000000000000000000000000000000000e0";
 const h = (n: number) => `0x${n.toString(16).padStart(64, "0")}`;
 const label = (address: string, name: string): BookLabel => ({ address, name, section: "contracts" });
 const CODE = "0x6080604052" as const;
+const GENESIS = "0x" + "9e".repeat(32);
 
 let ctx: Awaited<ReturnType<typeof migratedPglite>>;
 let db: ChainDb;
@@ -32,8 +33,15 @@ beforeAll(async () => {
 afterAll(async () => ctx.close());
 beforeEach(async () => ctx.truncateAll());
 
-async function tx(hash: string, height: number, to: string | null, receipt: { status: number; contractAddress?: string | null }) {
-  await db.insert(transactions).values({ hash, blockHeight: height, from: DEPLOYER, to });
+async function tx(
+  hash: string,
+  height: number,
+  to: string | null,
+  receipt: { status: number; contractAddress?: string | null },
+  block: { hash: string; superseded: boolean } | null = null,
+) {
+  if (block) await db.insert(blocks).values({ hash: block.hash, height, blueScore: height, timestamp: height, superseded: block.superseded }).onConflictDoNothing();
+  await db.insert(transactions).values({ hash, blockHeight: height, from: DEPLOYER, to, blockHash: block?.hash ?? null });
   await db.insert(receipts).values({ txHash: hash, status: receipt.status, contractAddress: receipt.contractAddress ?? null });
 }
 
@@ -77,10 +85,17 @@ describe("backfill recovery", () => {
   const INPUT = `0x${SALT}${INIT}`;
   const DERIVED = arachnidDeployAddress(INPUT)!;
 
+  beforeEach(async () => {
+    await db.insert(indexerState).values({ id: 1, lastHeight: 0, genesisHash: GENESIS });
+  });
+
   /** An RPC whose reads can be made to fail for chosen tx hashes / addresses. */
-  function rpc(fail: { tx?: Set<string>; code?: Set<string> } = {}) {
+  function rpc(fail: { tx?: Set<string>; code?: Set<string> } = {}, genesis = GENESIS) {
     const calls: string[] = [];
     const r: BackfillRpc = {
+      async genesis() {
+        return genesis;
+      },
       async getTransaction(hash) {
         calls.push(`tx:${hash}`);
         if (fail.tx?.has(hash)) throw new Error("rpc down");
@@ -106,13 +121,13 @@ describe("backfill recovery", () => {
     const saved: BackfillCursor[] = [];
     const first = await backfillCreations(db, rpc({ tx: new Set([h(20)]) }).r, { cursor: null, saveCursor: (c) => saved.push(c) });
     expect(first.unresolved).toMatchObject({ hash: h(20), blockHeight: 20 });
-    expect(first.cursor).toEqual({ height: 10, hash: h(10) });
-    expect(saved.at(-1)).toEqual({ height: 10, hash: h(10) });
+    expect(first.cursor).toEqual({ height: 10, hash: h(10), genesis: GENESIS });
+    expect(saved.at(-1)).toEqual({ height: 10, hash: h(10), genesis: GENESIS });
     expect((await db.select().from(contracts)).map((c) => c.address).sort()).not.toContain(DERIVED);
 
     const resumed = await backfillCreations(db, rpc().r, { cursor: first.cursor });
     expect(resumed.unresolved).toBeNull();
-    expect(resumed.cursor).toEqual({ height: 30, hash: h(30) });
+    expect(resumed.cursor).toEqual({ height: 30, hash: h(30), genesis: GENESIS });
     const rows = await db.select().from(contracts);
     expect(rows.map((c) => c.address).sort()).toEqual([A, B, DERIVED].sort());
     expect(rows.find((c) => c.address === DERIVED)).toMatchObject({ creationTx: h(20), creator: DEPLOYER, bytecodeHash: keccak256(CODE) });
@@ -122,7 +137,7 @@ describe("backfill recovery", () => {
     await seedThree();
     const first = await backfillCreations(db, rpc({ code: new Set([DERIVED]) }).r, { cursor: null });
     expect(first.unresolved?.hash).toBe(h(20));
-    expect(first.cursor).toEqual({ height: 10, hash: h(10) });
+    expect(first.cursor).toEqual({ height: 10, hash: h(10), genesis: GENESIS });
     const resumed = await backfillCreations(db, rpc().r, { cursor: first.cursor });
     expect(resumed.unresolved).toBeNull();
     expect((await db.select().from(contracts)).map((c) => c.address)).toContain(DERIVED);
@@ -148,5 +163,42 @@ describe("backfill recovery", () => {
     const again = await backfillCreations(db, r, { cursor: null });
     expect(calls).toEqual([]);
     expect(again.skipped).toBe(3);
+  });
+
+  it("refuses, before any read or write, an RPC on another chain or an index with no recorded genesis", async () => {
+    await seedThree();
+    const other = rpc({}, "0x" + "77".repeat(32));
+    await expect(backfillCreations(db, other.r, { cursor: null })).rejects.toBeInstanceOf(BackfillRefused);
+    expect(other.calls).toEqual([]);
+    expect(await db.select().from(contracts)).toEqual([]);
+    await db.delete(indexerState);
+    await expect(backfillCreations(db, rpc().r, { cursor: null })).rejects.toThrow(/no recorded genesis/);
+    expect(await db.select().from(contracts)).toEqual([]);
+  });
+
+  it("refuses a checkpoint taken on another chain", async () => {
+    await seedThree();
+    const stale = { height: 25, hash: h(25), genesis: "0x" + "77".repeat(32) };
+    await expect(backfillCreations(db, rpc().r, { cursor: stale })).rejects.toThrow(/checkpoint was taken on chain/);
+    expect(await db.select().from(contracts)).toEqual([]);
+  });
+
+  it("does not scan a creation left in a superseded block", async () => {
+    await tx(h(10), 10, null, { status: 1, contractAddress: A }, { hash: h(0xb1), superseded: true });
+    await tx(h(11), 11, null, { status: 1, contractAddress: B }, { hash: h(0xb2), superseded: false });
+    const { r } = rpc();
+    const res = await backfillCreations(db, r, { cursor: null });
+    expect(res.scanned).toBe(1);
+    expect((await db.select().from(contracts)).map((c) => c.address)).toEqual([B]);
+  });
+});
+
+describe("bookMatchesIndex", () => {
+  it("is true only when the book's genesis is the index's recorded genesis", async () => {
+    expect((await bookMatchesIndex(db, GENESIS)).ok).toBe(false); // nothing recorded
+    await db.insert(indexerState).values({ id: 1, lastHeight: 0, genesisHash: GENESIS });
+    expect((await bookMatchesIndex(db, GENESIS.toUpperCase().replace("0X", "0x"))).ok).toBe(true);
+    expect((await bookMatchesIndex(db, "0x" + "77".repeat(32))).ok).toBe(false);
+    expect((await bookMatchesIndex(db, null)).ok).toBe(false);
   });
 });

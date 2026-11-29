@@ -50,6 +50,11 @@ export interface ContractSearchParams {
   offset?: number;
 }
 
+/** A next-page offset the API can honour (offsets past CONTRACTS_OFFSET_MAX are refused), else null. */
+function continuation(next: number): number | null {
+  return next <= CONTRACTS_OFFSET_MAX ? next : null;
+}
+
 /** Escapes LIKE metacharacters so a user query is matched literally. */
 export function escapeLike(s: string): string {
   return s.replace(/[\\%_]/g, (c) => `\\${c}`);
@@ -83,7 +88,7 @@ export function searchBook(p: ContractSearchParams): ContractSearchResult {
     query: q,
     // The book carries no verification state: the index answers that.
     results: page.map((l) => ({ address: l.address, name: l.name, creationTx: null, verified: false, verification: "unverified" as const })),
-    nextOffset: offset + limit < all.length ? offset + limit : null,
+    nextOffset: offset + limit < all.length ? continuation(offset + limit) : null,
   };
 }
 
@@ -127,7 +132,7 @@ export async function searchContracts(p: ContractSearchParams, db: ChainDb | nul
         const v = contractVerification(matchType);
         return { ...r, verified: v.verified, verification: v.status };
       }),
-      nextOffset: rows.length > limit ? offset + limit : null,
+      nextOffset: rows.length > limit ? continuation(offset + limit) : null,
     };
   } catch (err) {
     log.warn("contracts.search.index_failed", { error: err instanceof Error ? err.message : String(err) });

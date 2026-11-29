@@ -31,6 +31,7 @@ import type { DagStats } from "@/lib/citrate/dag";
 import { getDb } from "@/lib/db/client";
 import {
   blocks,
+  contracts,
   dagEdges,
   transactions,
   receipts,
@@ -232,6 +233,22 @@ export async function ingestBlock(ref: number | "latest", opts: IngestOptions = 
       .returning({ hash: blocks.hash });
     superseded = displaced.length;
 
+    // Reorg cleanup: a deployment recorded from a displaced block is no longer
+    // canonical. Drop its contracts row and the creating tx's link; if this block
+    // carries the same tx, step 8 records it again. Rows with no creation tx (book
+    // labels for genesis contracts) are untouched.
+    if (displaced.length) {
+      const displacedTxs = sql`(select lower(t.hash) from ${transactions} t where t.block_hash in (${sql.join(
+        displaced.map((d) => sql`${d.hash}`),
+        sql`, `,
+      )}))`;
+      await tx.delete(contracts).where(sql`${contracts.creationTx} in ${displacedTxs}`);
+      await tx
+        .update(transactions)
+        .set({ createdContract: null })
+        .where(inArray(transactions.blockHash, displaced.map((d) => d.hash)));
+    }
+
     // Reorg cleanup (RA-3): drop decoded transfers for displaced blocks so aggregates
     // (rich lists, token activity) never double-count across a reorg.
     if (displaced.length) {
@@ -372,9 +389,18 @@ export async function ingestBlock(ref: number | "latest", opts: IngestOptions = 
     }
 
     // 8. Contract creations by the txs this block owns, linked from transactions.created_contract.
+    //    In a savepoint (upsertContracts opens a nested transaction): a failure here is
+    //    logged and rolled back to the savepoint, and the block still lands; the
+    //    backfill records what was missed. It never wedges the height.
     const ownedLc = new Set([...owned].map((h) => h.toLowerCase()));
     const myContracts = created.filter((c) => c.creationTx !== null && ownedLc.has(c.creationTx));
-    if (myContracts.length) await upsertContracts(tx as unknown as ChainDb, myContracts);
+    if (myContracts.length) {
+      try {
+        await upsertContracts(tx as unknown as ChainDb, myContracts);
+      } catch (err) {
+        console.warn(`[indexer] contracts: block ${block.height}: contract write failed, left for the backfill: ${(err as Error).message}`);
+      }
+    }
   });
 
   return { persisted: true, height: block.height, hash: block.hash, txCount: txs.length, finalized, superseded };
@@ -407,7 +433,14 @@ async function readCreations(
   if (!candidates.length) return [];
   return resolveCandidates(candidates, {
     getCode: (address) => code.call(source, address, height),
-    nameFor: bookNameFor,
+    // A label is never worth failing a height for.
+    nameFor: (address) => {
+      try {
+        return bookNameFor(address);
+      } catch {
+        return null;
+      }
+    },
     warn: (m) => console.warn(`[indexer] contracts: block ${height}: ${m}`),
   });
 }

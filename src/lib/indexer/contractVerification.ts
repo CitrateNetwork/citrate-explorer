@@ -24,7 +24,8 @@ const INDEX_GENESIS = sql`(select ${indexerState.genesisHash} from ${indexerStat
 /** Records that count for the `contracts` row in the enclosing query (see the module comment). */
 const FOR_ROW = sql`v.address = lower(${contracts.address})
   and v.genesis_hash = ${INDEX_GENESIS}
-  and v.runtime_code_hash = lower(${contracts.bytecodeHash})`;
+  and v.runtime_code_hash = lower(${contracts.bytecodeHash})
+  and v.source_format <> 'legacy'`;
 
 /** The best counting record's match type (full / partial / similar), or null. */
 export const bestMatchType: SQL<string | null> = sql<string | null>`(

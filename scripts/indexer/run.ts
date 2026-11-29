@@ -43,7 +43,7 @@ import {
 } from "@/lib/indexer/ingest";
 import { HeightScheduler } from "@/lib/indexer/scheduler";
 import { getDb, isDbEnabled } from "@/lib/db/client";
-import { seedBookLabels } from "@/lib/indexer/contractLabels";
+import { bookMatchesIndex, seedBookLabels } from "@/lib/indexer/contractLabels";
 import {
   checkGenesis,
   genesisRefusalMessage,
@@ -142,6 +142,12 @@ async function refreshContractLabels() {
   const db = getDb();
   if (!db) return;
   try {
+    // Runs after the genesis guard; a book for another chain generation labels nothing.
+    const chain = await bookMatchesIndex(db);
+    if (!chain.ok) {
+      console.warn(`[indexer] contract labels skipped: the vendored book is for chain ${chain.bookGenesis}, the index for ${chain.indexGenesis}`);
+      return;
+    }
     const r = await seedBookLabels(db, { warn: (m) => console.warn(`[indexer] ${m}`) });
     console.log(
       `[indexer] contract labels: ${r.total} book address(es), ${r.renamed} (re)labelled, ` +

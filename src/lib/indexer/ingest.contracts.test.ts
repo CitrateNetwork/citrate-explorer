@@ -8,7 +8,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { keccak256, type Hex } from "viem";
 import { migratedPglite } from "@/lib/db/tests/pglite";
-import { blocks, contracts, transactions } from "@/lib/db/schema";
+import { blocks, contracts, receipts, transactions } from "@/lib/db/schema";
 import { parseDagBlock, type RawCitrateTx } from "@/lib/citrate/rpc";
 import book from "@/generated/addresses.json";
 import fixture from "./fixtures/arachnid-create2-membership-stake-vault.json";
@@ -29,6 +29,14 @@ const CODE = "0x6080" as Hex;
 function tx(hash: string, to: string | null, input: string, index: number): RawCitrateTx {
   return { hash, from: DEPLOYER, to: to ?? undefined, input, value: "0x0", nonce: "0x1", gas: "0x5208", transactionIndex: `0x${index.toString(16)}` } as RawCitrateTx;
 }
+const BLOCK_TXS = [
+  tx(T1, null, "0x6080", 0),
+  tx(T2, fixture.tx.to, fixture.tx.input, 1),
+  tx(T3, fixture.tx.to, `0x${"22".repeat(32)}6080`, 2),
+  tx(T4, "0x1111111111111111111111111111111111111111", "0x", 3),
+];
+const blockAt = (hash: string, txs: RawCitrateTx[]) =>
+  parseDagBlock({ hash, number: "0x18e", timestamp: "0x6553f100", parentHash: h32("00"), blueScore: "0x18e", transactions: txs });
 const BLOCK = parseDagBlock({
   hash: h32("b0"),
   number: "0x18e",
@@ -49,9 +57,13 @@ const RECEIPTS: Record<string, Pick<IngestReceipt, "status" | "contractAddress">
   [T4]: { status: "success", contractAddress: null },
 };
 
-function source(code: (address: string, height: number) => Promise<Hex | undefined>, calls: Array<[string, number]>): ChainSource {
+function source(
+  code: (address: string, height: number) => Promise<Hex | undefined>,
+  calls: Array<[string, number]>,
+  served = BLOCK,
+): ChainSource {
   return {
-    block: async () => BLOCK,
+    block: async () => served,
     finalityStats: async () => {
       throw new Error("stats unavailable in this test");
     },
@@ -118,5 +130,42 @@ describe("ingestBlock records contract creations", () => {
     await ingestBlock(398, { db, source: src });
     await ingestBlock(398, { db, source: src });
     expect(Object.keys(await rows()).sort()).toEqual([CREATED, DERIVED].sort());
+  });
+
+  it("a reorg that replaces the deployment's block with one that omits it removes the contract and the link", async () => {
+    await ingestBlock(398, { db, source: source(async () => CODE, []) });
+    expect(Object.keys(await rows()).sort()).toEqual([CREATED, DERIVED].sort());
+    // The winning block at the same height carries only the plain transfer.
+    const winner = blockAt(h32("b1"), [BLOCK_TXS[3]]);
+    const res = await ingestBlock(398, { db, source: source(async () => CODE, [], winner) });
+    expect(res.superseded).toBe(1);
+    expect(await rows()).toEqual({});
+    expect(await link(T1)).toBeNull();
+    expect(await link(T2)).toBeNull();
+  });
+
+  it("a reorg whose winning block carries the same deployment keeps it", async () => {
+    await ingestBlock(398, { db, source: source(async () => CODE, []) });
+    const winner = blockAt(h32("b1"), BLOCK_TXS);
+    await ingestBlock(398, { db, source: source(async () => CODE, [], winner) });
+    expect(Object.keys(await rows()).sort()).toEqual([CREATED, DERIVED].sort());
+    expect(await link(T1)).toBe(CREATED);
+  });
+
+  it("a contract write failure is rolled back to its savepoint: the block still lands, nothing half-written", async () => {
+    await ctx.client.exec(`
+      create function refuse_contracts() returns trigger language plpgsql as $$ begin raise exception 'contracts not writable'; end $$;
+      create trigger refuse_contracts before insert on contracts for each row execute function refuse_contracts();
+    `);
+    try {
+      const res = await ingestBlock(398, { db, source: source(async () => CODE, []) });
+      expect(res.persisted).toBe(true);
+      expect(await db.select().from(blocks)).toHaveLength(1);
+      expect(await db.select().from(receipts)).toHaveLength(4);
+      expect(await rows()).toEqual({});
+      expect(await link(T1)).toBeNull();
+    } finally {
+      await ctx.client.exec("drop trigger refuse_contracts on contracts; drop function refuse_contracts();");
+    }
   });
 });

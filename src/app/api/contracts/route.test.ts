@@ -104,6 +104,16 @@ describe("GET /api/contracts", () => {
     ]);
   });
 
+  it("never returns a continuation past the deepest offset the API serves", async () => {
+    dbState.mode = "rows";
+    dbState.rows = Array.from({ length: 101 }, (_, i) => ({ address: `0x${i}`, name: `C${i}`, creationTx: null, matchType: null }));
+    const atMax = await (await GET(req("/api/contracts?q=c&limit=100&offset=10000"))).json();
+    expect(atMax.results).toHaveLength(100);
+    expect(atMax.nextOffset).toBeNull();
+    const below = await (await GET(req("/api/contracts?q=c&limit=100&offset=9900"))).json();
+    expect(below.nextOffset).toBe(10_000);
+  });
+
   it("falls back to the book when the index has no match yet, or errors (without leaking the error)", async () => {
     dbState.mode = "rows";
     const empty = await (await GET(req("/api/contracts?q=ModelRegistry"))).json();

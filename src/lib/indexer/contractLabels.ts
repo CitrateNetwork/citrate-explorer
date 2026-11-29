@@ -23,7 +23,7 @@
  */
 import { inArray, sql } from "drizzle-orm";
 import book from "@/generated/addresses.json";
-import { contracts } from "@/lib/db/schema";
+import { contracts, indexerState } from "@/lib/db/schema";
 import type { ChainDb } from "./types";
 import { fullMatchName } from "./contractVerification";
 
@@ -78,6 +78,21 @@ export function deriveBookLabels(bookJson: Json): BookLabel[] {
     if (typeof value === "string") add(name, value, "top-level");
   }
   return [...out.values()];
+}
+
+/**
+ * Whether the vendored book describes the chain this index holds: the book's
+ * `genesisHash` equals indexer_state.genesis_hash. Label seeding is skipped
+ * otherwise, so a book for one chain generation never labels another's index.
+ */
+export async function bookMatchesIndex(
+  db: ChainDb,
+  bookGenesis: string | null = typeof (book as Json).genesisHash === "string" ? ((book as Json).genesisHash as string) : null,
+): Promise<{ ok: boolean; bookGenesis: string | null; indexGenesis: string | null }> {
+  const [state] = await db.select({ g: indexerState.genesisHash }).from(indexerState).where(sql`${indexerState.id} = 1`);
+  const indexGenesis = state?.g?.toLowerCase() ?? null;
+  const b = bookGenesis?.toLowerCase() ?? null;
+  return { ok: b !== null && b === indexGenesis, bookGenesis: b, indexGenesis };
 }
 
 let cached: BookLabel[] | null = null;

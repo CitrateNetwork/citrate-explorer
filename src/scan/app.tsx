@@ -44,7 +44,10 @@ function CommandPalette({ open, onClose }) {
   // Debounced contract-name lookup while typing (name-like queries only).
   useEffect(() => {
     const term = q.trim();
-    if (!open || !CONTRACT_NAME_RE.test(term)) { setContractHits([]); return; }
+    // Hits always belong to the query on screen: clear them as soon as it changes,
+    // so Enter during a pending lookup can never open the previous name's contract.
+    setContractHits([]);
+    if (!open || !CONTRACT_NAME_RE.test(term)) return;
     let cancelled = false;
     const t = setTimeout(() => {
       fetch(`/api/contracts?q=${encodeURIComponent(term)}&limit=5`)

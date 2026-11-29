@@ -17,14 +17,15 @@
  * paths. For CREATE2 the EVM-level creator is the factory; the sender is what
  * an operator searches by, and the factory is implied by the tx's `to`.
  *
- * Every function here is total: bad input yields "no candidate", never a throw.
- * The ingest hot path wraps the whole step in try/catch as well, so a contract
- * indexing failure can never fail block ingestion.
+ * Detection is total: bad input yields "no candidate", never a throw. In ingest
+ * (./ingest.ts) a code read failure is absorbed by resolveCandidates and the
+ * write runs in a savepoint whose failure is logged, so contract indexing never
+ * fails a height; the backfill records what was missed.
  *
  * Data source (Rule 11): block txs + receipts from live RPC; eth_getCode for the
  * runtime bytecode; written to the `contracts` table.
  */
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, inArray, isNull, sql } from "drizzle-orm";
 import { concat, keccak256, type Address, type Hex } from "viem";
 import { contracts, transactions } from "@/lib/db/schema";
 import type { ChainDb } from "./types";
@@ -256,7 +257,7 @@ export async function upsertContracts(db: ChainDb, rows: readonly ContractRow[])
       await t
         .update(transactions)
         .set({ createdContract: r.address.toLowerCase() })
-        .where(and(eq(transactions.hash, r.creationTx), isNull(transactions.createdContract)));
+        .where(and(sql`lower(${transactions.hash}) = ${r.creationTx.toLowerCase()}`, isNull(transactions.createdContract)));
     }
   });
   return rows.length;

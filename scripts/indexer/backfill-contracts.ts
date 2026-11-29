@@ -36,8 +36,9 @@ import { keccak256, type Address, type Hash, type Hex } from "viem";
 import { getDb } from "@/lib/db/client";
 import { contracts } from "@/lib/db/schema";
 import { harnessClient } from "@/lib/harness/client";
-import { backfillCreations, type BackfillCursor } from "@/lib/indexer/contractBackfill";
-import { seedBookLabels } from "@/lib/indexer/contractLabels";
+import { backfillCreations, BackfillRefused, boundGenesis, type BackfillCursor } from "@/lib/indexer/contractBackfill";
+import { GENESIS_REFUSED_EXIT, liveGenesisRpc } from "@/lib/indexer/genesis";
+import { bookMatchesIndex, seedBookLabels } from "@/lib/indexer/contractLabels";
 import type { ChainDb } from "@/lib/indexer/types";
 
 interface Args {
@@ -99,7 +100,9 @@ function readCursor(file: string): BackfillCursor | null {
   if (!existsSync(file)) return null;
   try {
     const c = JSON.parse(readFileSync(file, "utf8"));
-    return Number.isInteger(c.height) && typeof c.hash === "string" ? c : null;
+    return Number.isInteger(c.height) && typeof c.hash === "string" && (c.genesis === undefined || typeof c.genesis === "string")
+      ? c
+      : null;
   } catch {
     return null;
   }
@@ -118,8 +121,20 @@ async function main() {
   const mode = args.dryRun ? "DRY RUN (no writes)" : "write";
   log(`mode=${mode} page=${args.pageSize} rps=${process.env.BACKFILL_RPC_RPS ?? 5}`);
 
-  // 1. Labels from the address book.
-  if (!args.skipLabels) {
+  // 0. Chain binding: the RPC's block 0 must be the index's recorded genesis.
+  const genesisRpc = liveGenesisRpc(client);
+  const rpcGenesis = async () => {
+    const g = await genesisRpc.blockHashAt(0);
+    if (!g) throw new Error("RPC returned no block 0; cannot check the genesis");
+    return g;
+  };
+  const genesis = await boundGenesis(db, { genesis: rpcGenesis });
+
+  // 1. Labels from the address book (only for the chain the book describes).
+  const bookChain = args.skipLabels ? null : await bookMatchesIndex(db);
+  if (bookChain && !bookChain.ok) {
+    warn(`labels skipped: the vendored book is for chain ${bookChain.bookGenesis}, the index for ${genesis}`);
+  } else if (!args.skipLabels) {
     const r = await seedBookLabels(db, { dryRun: args.dryRun, warn });
     log(
       `labels: ${r.total} book address(es); ${r.renamed} to (re)label, ${r.unchanged} unchanged, ` +
@@ -128,13 +143,15 @@ async function main() {
   }
 
   // 2. Scan indexed creation txs.
-  if (args.resetCursor && existsSync(args.cursorFile)) rmSync(args.cursorFile);
+  // A dry run never touches the checkpoint file: --reset-cursor only resets in memory.
+  if (args.resetCursor && !args.dryRun && existsSync(args.cursorFile)) rmSync(args.cursorFile);
   const start: BackfillCursor | null =
-    args.fromHeight !== null ? { height: args.fromHeight, hash: "" } : readCursor(args.cursorFile);
+    args.fromHeight !== null ? { height: args.fromHeight, hash: "" } : args.resetCursor ? null : readCursor(args.cursorFile);
   if (start) log(`resuming after height=${start.height} hash=${start.hash || "(start of height)"}`);
   const scan = await backfillCreations(
     db,
     {
+      genesis: rpcGenesis,
       getTransaction: (hash: Hash) => limited(() => client.getTransaction({ hash })),
       getCode,
     },
@@ -195,6 +212,10 @@ async function main() {
 main().then(
   () => process.exit(process.exitCode ?? 0),
   (e) => {
+    if (e instanceof BackfillRefused) {
+      console.error("[backfill-contracts] refused:", e.message);
+      process.exit(GENESIS_REFUSED_EXIT);
+    }
     console.error("[backfill-contracts] fatal:", e);
     process.exit(1);
   },

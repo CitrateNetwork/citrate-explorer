@@ -17,12 +17,18 @@
  *     link write was lost is relinked even though its row is complete, and a
  *     row counts as complete only with that link in place.
  *
- * Data source (Rule 11): the indexed transactions / receipts / contracts tables;
- * live RPC for eth_getTransactionByHash and eth_getCode.
+ * Chain-bound: before anything is read or written, the RPC's block 0 must equal
+ * the index's recorded genesis (indexer_state.genesis_hash), so an RPC on another
+ * chain (a reroll) can never put its code hashes next to this index's creation
+ * txs. A checkpoint carries that genesis and is refused for any other chain.
+ * Transactions in superseded blocks are not scanned: they are not canonical.
+ *
+ * Data source (Rule 11): the indexed transactions / receipts / blocks / contracts
+ * tables; live RPC for block 0, eth_getTransactionByHash and eth_getCode.
  */
 import { and, eq, isNotNull, or, sql, inArray } from "drizzle-orm";
 import type { Address, Hash, Hex } from "viem";
-import { contracts, receipts, transactions } from "@/lib/db/schema";
+import { blocks, contracts, indexerState, receipts, transactions } from "@/lib/db/schema";
 import {
   ARACHNID_FACTORY,
   arachnidDeployAddress,
@@ -37,9 +43,21 @@ import type { ChainDb } from "./types";
 export interface BackfillCursor {
   height: number;
   hash: string;
+  /** The chain (block 0 hash) the checkpoint was taken on. */
+  genesis?: string;
+}
+
+/** The backfill refused to run: the RPC, the index or the checkpoint belong to different chains. */
+export class BackfillRefused extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BackfillRefused";
+  }
 }
 
 export interface BackfillRpc {
+  /** Hash of block 0 on the RPC's chain. */
+  genesis(): Promise<string>;
   getTransaction(hash: Hash): Promise<{ input?: string | null }>;
   getCode(address: Address): Promise<Hex | undefined>;
 }
@@ -99,10 +117,34 @@ async function completeSets(db: ChainDb, addrs: string[], txs: string[]) {
   return { done, doneTx };
 }
 
+/**
+ * The genesis this run is bound to: the index's recorded genesis, which the RPC's
+ * block 0 must equal. Throws BackfillRefused otherwise, before any write.
+ */
+export async function boundGenesis(db: ChainDb, rpc: Pick<BackfillRpc, "genesis">): Promise<string> {
+  const [state] = await db.select({ g: indexerState.genesisHash }).from(indexerState).where(sql`${indexerState.id} = 1`);
+  const indexGenesis = state?.g?.toLowerCase() ?? null;
+  if (!indexGenesis) {
+    throw new BackfillRefused("the index has no recorded genesis; run the indexer once (its genesis guard records it) before backfilling");
+  }
+  const rpcGenesis = (await rpc.genesis()).toLowerCase();
+  if (rpcGenesis !== indexGenesis) {
+    throw new BackfillRefused(`the RPC serves chain ${rpcGenesis} but the index holds chain ${indexGenesis}; refusing to mix them`);
+  }
+  return indexGenesis;
+}
+
 export async function backfillCreations(db: ChainDb, rpc: BackfillRpc, opts: BackfillOptions): Promise<BackfillResult> {
   const pageSize = Math.min(5000, Math.max(1, opts.pageSize ?? 500));
   const warn = opts.warn ?? (() => {});
   const log = opts.log ?? (() => {});
+  const genesis = await boundGenesis(db, rpc);
+  if (opts.cursor?.genesis !== undefined && opts.cursor.genesis.toLowerCase() !== genesis) {
+    throw new BackfillRefused(
+      `the checkpoint was taken on chain ${opts.cursor.genesis}, not this index's chain ${genesis}; pass --reset-cursor (or --from-height)`,
+    );
+  }
+  const bind = (c: BackfillCursor): BackfillCursor => ({ height: c.height, hash: c.hash, genesis });
   const res: BackfillResult = { scanned: 0, recorded: 0, skipped: 0, relinked: 0, cursor: opts.cursor, unresolved: null };
 
   for (;;) {
@@ -122,6 +164,8 @@ export async function backfillCreations(db: ChainDb, rpc: BackfillRpc, opts: Bac
       .where(
         and(
           isNotNull(transactions.blockHeight),
+          // Canonical only: a tx left in a superseded block is not a deployment on this chain.
+          sql`not exists (select 1 from ${blocks} b where b.hash = ${transactions.blockHash} and b.superseded)`,
           after,
           opts.toHeight != null ? sql`${transactions.blockHeight} <= ${opts.toHeight}` : undefined,
           or(eq(transactions.to, ARACHNID_FACTORY), isNotNull(receipts.contractAddress)),
@@ -192,14 +236,14 @@ export async function backfillCreations(db: ChainDb, rpc: BackfillRpc, opts: Bac
     if (stop) {
       // Checkpoint just before the first unresolved creation, then stop: a rerun retries it.
       const prev = stop.index > 0 ? rows[stop.index - 1] : null;
-      res.cursor = prev ? { height: prev.blockHeight as number, hash: prev.hash } : cursor;
+      res.cursor = prev ? bind({ height: prev.blockHeight as number, hash: prev.hash }) : cursor;
       const at = rows[stop.index];
       res.unresolved = { hash: at.hash, blockHeight: at.blockHeight as number, reason: stop.reason };
       if (!opts.dryRun && res.cursor) opts.saveCursor?.(res.cursor);
       return res;
     }
     const last = rows[rows.length - 1];
-    res.cursor = { height: last.blockHeight as number, hash: last.hash };
+    res.cursor = bind({ height: last.blockHeight as number, hash: last.hash });
     if (!opts.dryRun) opts.saveCursor?.(res.cursor);
     log(`page done through height ${res.cursor.height}: scanned=${res.scanned} recorded=${res.recorded} skipped=${res.skipped}`);
     if (rows.length < pageSize) return res;
