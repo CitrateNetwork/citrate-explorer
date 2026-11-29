@@ -5,40 +5,45 @@
  * step outputs computed from them) becomes shell syntax. Values go through
  * `env:` and are referenced as quoted shell variables instead.
  *
- * The scanner is deliberately small (no YAML dependency): it finds each `run:`
- * key, takes its inline value or its indented block scalar, and reports any
- * `${{` inside. The negative controls below prove it fires.
+ * The scanner parses each workflow with a real YAML parser and inspects the
+ * DECODED string of every `run` key, wherever it appears (job steps, composite
+ * action steps). Parsing rather than matching lines means quoted keys
+ * (`"run":`), quoted scalars containing `#`, flow mappings and every block
+ * scalar style are all seen the way GitHub Actions sees them. The negative
+ * controls below prove it fires.
  */
 import { describe, it, expect } from "vitest";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { load } from "js-yaml";
 
 export interface Hit {
-  line: number;
+  /** Location of the `run` key, e.g. `jobs.lint.steps[1].run`. */
+  path: string;
+  /** The offending line(s) of the decoded script. */
   text: string;
 }
 
 export function runScriptInterpolations(yaml: string): Hit[] {
-  const lines = yaml.split(/\r?\n/);
   const hits: Hit[] = [];
-  const RUN = /^(\s*)(?:-\s+)?run:\s*(.*)$/;
-  for (let i = 0; i < lines.length; i++) {
-    const m = RUN.exec(lines[i]);
-    if (!m) continue;
-    const keyIndent = lines[i].indexOf("run:");
-    const inline = m[2].replace(/\s+#.*$/, "");
-    if (/^[|>][-+0-9]*$/.test(inline.trim())) {
-      for (let j = i + 1; j < lines.length; j++) {
-        const l = lines[j];
-        if (l.trim() === "") continue;
-        const indent = l.length - l.trimStart().length;
-        if (indent <= keyIndent) break;
-        if (l.includes("${{")) hits.push({ line: j + 1, text: l.trim() });
-      }
-    } else if (inline.includes("${{")) {
-      hits.push({ line: i + 1, text: lines[i].trim() });
+  const walk = (node: unknown, path: string): void => {
+    if (Array.isArray(node)) {
+      node.forEach((v, i) => walk(v, `${path}[${i}]`));
+      return;
     }
-  }
+    if (node === null || typeof node !== "object") return;
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      const here = path ? `${path}.${k}` : k;
+      if (k === "run" && typeof v === "string") {
+        for (const l of v.split(/\r?\n/)) {
+          if (l.includes("${{")) hits.push({ path: here, text: l.trim() });
+        }
+      } else {
+        walk(v, here);
+      }
+    }
+  };
+  walk(load(yaml), "");
   return hits;
 }
 
@@ -71,7 +76,9 @@ describe("scanner negative controls", () => {
       "      - name: next",
       "        run: echo ok",
     ].join("\n");
-    expect(runScriptInterpolations(y)).toEqual([{ line: 7, text: "./check.py ${{ steps.changed.outputs.list }}" }]);
+    expect(runScriptInterpolations(y)).toEqual([
+      { path: "jobs.a.steps[0].run", text: "./check.py ${{ steps.changed.outputs.list }}" },
+    ]);
   });
 
   it("flags an expression in an inline run: value and in a folded block", () => {
@@ -81,7 +88,7 @@ describe("scanner negative controls", () => {
       "  - run: >-",
       "      echo ${{ github.head_ref }}",
     ].join("\n");
-    expect(runScriptInterpolations(y).map((h) => h.line)).toEqual([2, 4]);
+    expect(runScriptInterpolations(y).map((h) => h.path)).toEqual(["steps[0].run", "steps[1].run"]);
   });
 
   it("allows expressions in env:, if: and with: (the safe channel)", () => {
@@ -100,7 +107,7 @@ describe("scanner negative controls", () => {
   });
 
   it("stops the block at the next key at the same indentation", () => {
-    const y = ["  - run: |", "      echo safe", "    env:", "      X: ${{ github.sha }}"].join("\n");
+    const y = ["steps:", "  - run: |", "      echo safe", "    env:", "      X: ${{ github.sha }}"].join("\n");
     expect(runScriptInterpolations(y)).toEqual([]);
   });
 

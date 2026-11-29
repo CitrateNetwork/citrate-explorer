@@ -47,8 +47,18 @@ async function load() {
   return await import("./ratelimit");
 }
 
-beforeEach(() => fakeUpstash());
+// The shared store counts in fixed windows aligned to the epoch (3 s for the
+// rate/burst used here). Pin the clock to the start of a window so a sequence
+// of calls can never straddle a boundary and land on a fresh counter.
+const WINDOW_START_MS = 1_800_000_000_000; // a multiple of every window length used below
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(WINDOW_START_MS);
+  fakeUpstash();
+});
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   vi.resetModules();
@@ -76,6 +86,8 @@ describe("checkRateLimit — shared-store operation cost", () => {
 
   it("N single-cost calls and one N-cost call consume the same shared budget", async () => {
     const mod = await load();
+    expect(mod.redisWindowSec(2, 5)).toBe(3);
+    expect(WINDOW_START_MS % 3000).toBe(0);
     for (let i = 0; i < 5; i++) {
       expect((await mod.checkRateLimit("test:dist:singles", 2, 5)).ok).toBe(true);
     }
@@ -99,6 +111,9 @@ describe("rateLimit — in-memory cost clamp via checkRateLimit", () => {
     vi.unstubAllEnvs();
     vi.stubEnv("UPSTASH_REDIS_REST_URL", "");
     vi.stubEnv("UPSTASH_REDIS_REST_TOKEN", "");
+    // The Vercel Marketplace pair is the other supported scheme (upstashEnv.ts).
+    vi.stubEnv("KV_REST_API_URL", "");
+    vi.stubEnv("KV_REST_API_TOKEN", "");
     vi.resetModules();
     const mod = await import("./ratelimit");
     expect(mod.isDistributed()).toBe(false);

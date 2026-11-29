@@ -43,6 +43,9 @@ const evaluated = () => (globalThis as Record<string, unknown>)[MARK] ?? 0;
 let cacheDir: string;
 
 beforeEach(() => {
+  // Every fixture is 0.8.26; an ambient allowlist must not reject it before the
+  // digest check under test is reached.
+  vi.stubEnv("CITRATE_VERIFY_ALLOWED_COMPILERS", "0.8.26");
   delete (globalThis as Record<string, unknown>)[MARK];
   cacheDir = mkdtempSync(join(tmpdir(), "solc-cache-"));
 });
