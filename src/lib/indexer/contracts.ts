@@ -24,10 +24,10 @@
  * Data source (Rule 11): block txs + receipts from live RPC; eth_getCode for the
  * runtime bytecode; written to the `contracts` table.
  */
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { concat, keccak256, type Address, type Hex } from "viem";
-import type { Database } from "@/lib/db/client";
 import { contracts, transactions } from "@/lib/db/schema";
+import type { ChainDb } from "./types";
 
 /** Arachnid deterministic-deployment proxy (same address on every EVM chain). */
 export const ARACHNID_FACTORY = "0x4e59b44847b379578588920ca78fbf26c0b4956c";
@@ -159,7 +159,21 @@ export async function resolveCandidates(
   candidates: readonly ContractCandidate[],
   deps: ResolveDeps,
 ): Promise<ContractRow[]> {
+  return (await resolveCandidatesDetailed(candidates, deps)).rows;
+}
+
+/**
+ * As {@link resolveCandidates}, also returning the candidates left UNRESOLVED:
+ * a CREATE2 whose getCode failed (its address is derived, so it is neither
+ * recorded nor known to be empty). The backfill uses this to stop its
+ * checkpoint before an unresolved creation, so a rerun retries it.
+ */
+export async function resolveCandidatesDetailed(
+  candidates: readonly ContractCandidate[],
+  deps: ResolveDeps,
+): Promise<{ rows: ContractRow[]; failed: ContractCandidate[] }> {
   const rows: (ContractRow | null)[] = new Array(candidates.length).fill(null);
+  const failedAt: boolean[] = new Array(candidates.length).fill(false);
   const limit = Math.max(1, Math.min(16, deps.concurrency ?? 4));
   let next = 0;
   const worker = async () => {
@@ -176,7 +190,10 @@ export async function resolveCandidates(
         deps.warn?.(`getCode ${c.address} (${c.kind} ${c.creationTx}) failed: ${(err as Error).message}`);
       }
       if (!failed && !hasCode(code)) continue;
-      if (failed && c.kind === "CREATE2") continue;
+      if (failed && c.kind === "CREATE2") {
+        failedAt[i] = true;
+        continue;
+      }
       rows[i] = {
         address: c.address,
         name: deps.nameFor?.(c.address) ?? null,
@@ -187,7 +204,10 @@ export async function resolveCandidates(
     }
   };
   await Promise.all(Array.from({ length: Math.min(limit, candidates.length) }, worker));
-  return rows.filter((r): r is ContractRow => r !== null);
+  return {
+    rows: rows.filter((r): r is ContractRow => r !== null),
+    failed: candidates.filter((_, i) => failedAt[i]),
+  };
 }
 
 /**
@@ -196,7 +216,7 @@ export async function resolveCandidates(
  * touch verified / compiler_version / proxy_impl, which the verify flow owns).
  * Built separately from the write so the SQL is unit-testable.
  */
-export function contractsUpsert(db: Database, rows: readonly ContractRow[]) {
+export function contractsUpsert(db: ChainDb, rows: readonly ContractRow[]) {
   return db
     .insert(contracts)
     .values(
@@ -220,19 +240,47 @@ export function contractsUpsert(db: Database, rows: readonly ContractRow[]) {
 }
 
 /**
- * Persists rows: one batched upsert into `contracts`, then links each creating
- * tx to its contract (`transactions.created_contract`, only where still null).
- * Returns the number of rows written.
+ * Persists rows in one transaction: one batched upsert into `contracts`, then
+ * links each creating tx to its contract (`transactions.created_contract`, only
+ * where still null). Either both land or neither does, so a contract row never
+ * exists without its link because the second write failed. Returns the number
+ * of rows written.
  */
-export async function upsertContracts(db: Database, rows: readonly ContractRow[]): Promise<number> {
+export async function upsertContracts(db: ChainDb, rows: readonly ContractRow[]): Promise<number> {
   if (!rows.length) return 0;
-  await contractsUpsert(db, rows);
-  for (const r of rows) {
-    if (!r.creationTx) continue;
-    await db
-      .update(transactions)
-      .set({ createdContract: r.address.toLowerCase() })
-      .where(and(eq(transactions.hash, r.creationTx), isNull(transactions.createdContract)));
-  }
+  await db.transaction(async (tx) => {
+    const t = tx as unknown as ChainDb;
+    await contractsUpsert(t, rows);
+    for (const r of rows) {
+      if (!r.creationTx) continue;
+      await t
+        .update(transactions)
+        .set({ createdContract: r.address.toLowerCase() })
+        .where(and(eq(transactions.hash, r.creationTx), isNull(transactions.createdContract)));
+    }
+  });
   return rows.length;
+}
+
+/**
+ * Repairs `transactions.created_contract` for the given creation txs from the
+ * `contracts` rows that name them, where the link is still null. DB-only (no
+ * RPC), so the backfill runs it for every page, including rows it skips as
+ * complete. Returns the number of links written.
+ */
+export async function repairCreationLinks(db: ChainDb, creationTxs: readonly string[]): Promise<number> {
+  if (!creationTxs.length) return 0;
+  const lc = [...new Set(creationTxs.map((h) => h.toLowerCase()))];
+  const fixed = await db
+    .update(transactions)
+    .set({ createdContract: sql`(select c.address from ${contracts} c where c.creation_tx = lower(${transactions.hash}) limit 1)` })
+    .where(
+      and(
+        isNull(transactions.createdContract),
+        inArray(sql`lower(${transactions.hash})`, lc),
+        sql`exists (select 1 from ${contracts} c where c.creation_tx = lower(${transactions.hash}))`,
+      ),
+    )
+    .returning({ hash: transactions.hash });
+  return fixed.length;
 }

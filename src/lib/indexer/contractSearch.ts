@@ -3,7 +3,9 @@
  * omni-search.
  *
  * Data source (Rule 11): the `contracts` table (written by the indexer + the
- * backfill + book-label seeding). When the index is unprovisioned, errors, or
+ * backfill + book-label seeding), and for verification the authoritative
+ * `verified_contracts` records (./contractVerification.ts: only a full match of
+ * the indexed code is `verified`). When the index is unprovisioned, errors, or
  * has nothing for the query yet, it answers from the vendored canonical address
  * book instead and says so (`source: "book"`), so a known deployment is never
  * unfindable just because the index is empty.
@@ -12,7 +14,10 @@ import { asc, ilike, or, sql, type SQL } from "drizzle-orm";
 import { log } from "@/lib/api/log";
 import { getDb } from "@/lib/db/client";
 import { contracts } from "@/lib/db/schema";
+import type { VerificationStatus } from "@/lib/verify/badge";
 import { bookLabels } from "./contractLabels";
+import { bestMatchType, contractVerification } from "./contractVerification";
+import type { ChainDb } from "./types";
 
 export const CONTRACTS_PAGE_DEFAULT = 25;
 export const CONTRACTS_PAGE_MAX = 100;
@@ -24,7 +29,10 @@ export interface ContractListItem {
   address: string;
   name: string | null;
   creationTx: string | null;
+  /** True only for a full verification match of the indexed code. */
   verified: boolean;
+  /** verified | partial-match | similar-match | unverified (src/lib/verify/badge.ts). */
+  verification: VerificationStatus;
 }
 
 export interface ContractSearchResult {
@@ -73,7 +81,8 @@ export function searchBook(p: ContractSearchParams): ContractSearchResult {
   return {
     source: "book",
     query: q,
-    results: page.map((l) => ({ address: l.address, name: l.name, creationTx: l.creationTx, verified: false })),
+    // The book carries no verification state: the index answers that.
+    results: page.map((l) => ({ address: l.address, name: l.name, creationTx: null, verified: false, verification: "unverified" as const })),
     nextOffset: offset + limit < all.length ? offset + limit : null,
   };
 }
@@ -91,9 +100,8 @@ export function contractsWhere(q: string): SQL | undefined {
  * address prefix), named contracts first, by name then address. Pages by
  * offset; fetches limit+1 rows to know whether another page exists.
  */
-export async function searchContracts(p: ContractSearchParams): Promise<ContractSearchResult> {
+export async function searchContracts(p: ContractSearchParams, db: ChainDb | null = getDb()): Promise<ContractSearchResult> {
   const { q, limit, offset } = normalizeParams(p);
-  const db = getDb();
   if (!db) return { ...searchBook({ q, limit, offset }), note: "index not provisioned; answering from the 40204 address book" };
   try {
     const rows = await db
@@ -101,7 +109,7 @@ export async function searchContracts(p: ContractSearchParams): Promise<Contract
         address: contracts.address,
         name: contracts.name,
         creationTx: contracts.creationTx,
-        verified: contracts.verified,
+        matchType: bestMatchType,
       })
       .from(contracts)
       .where(contractsWhere(q))
@@ -115,7 +123,10 @@ export async function searchContracts(p: ContractSearchParams): Promise<Contract
     return {
       source: "index",
       query: q,
-      results: rows.slice(0, limit),
+      results: rows.slice(0, limit).map(({ matchType, ...r }) => {
+        const v = contractVerification(matchType);
+        return { ...r, verified: v.verified, verification: v.status };
+      }),
       nextOffset: rows.length > limit ? offset + limit : null,
     };
   } catch (err) {

@@ -3,25 +3,24 @@
  * from the canonical 40204 address book.
  *
  * The indexer only started writing `contracts` with the contract-index change;
- * every block ingested before that left the table empty. This walks the
- * indexed `transactions` + `receipts` and records the same creations the
- * indexer now records (src/lib/indexer/contracts.ts):
- *   - CREATE:  receipts.contract_address (successful txs only);
- *   - CREATE2: txs sent to the Arachnid factory 0x4e59…956c. `transactions`
- *     does not store calldata, so each factory tx's input is fetched with
- *     eth_getTransactionByHash, the address derived, and confirmed by eth_getCode.
+ * every block ingested before that left the table empty. The scan phase
+ * (src/lib/indexer/contractBackfill.ts) walks the indexed `transactions` +
+ * `receipts` and records the same creations the indexer now records.
  *
  * Phases (each idempotent; re-running converges):
- *   1. labels: seed/refresh contracts.name (+ creation_tx/creator from the
- *      provenance ledger) for every book address. Skip with --skip-labels.
- *   2. scan:   keyset-paged walk of indexed creation txs from the cursor.
+ *   1. labels: seed/refresh contracts.name for every book address (a full
+ *      verification's name outranks the book). Skip with --skip-labels.
+ *   2. scan:   keyset-paged walk of indexed creation txs from the cursor. It
+ *      stops, checkpointed just before it, at a creation it could not resolve
+ *      (an RPC read failed); the script then exits 1 and a rerun retries it.
  *   3. code:   fill bytecode_hash for any contracts row still missing it
  *      (e.g. book rows whose block predates the index). Skip with --skip-code.
  *
  * Read-mostly: the DB is only read in --dry-run; RPC is read-only and
- * rate-limited (BACKFILL_RPC_RPS, default 5 req/s). Resumable: the last fully
- * processed (block_height, tx hash) is written to the cursor file after every
- * page, and rows that are already complete are skipped without any RPC.
+ * rate-limited (BACKFILL_RPC_RPS, default 5 req/s). Resumable: the checkpoint
+ * is written to the cursor file after every page, and rows that are already
+ * complete (including their transactions.created_contract link) are skipped
+ * without any RPC.
  *
  *   DATABASE_URL=… DATABASE_CA_CERT="$(cat ca.pem)" \
  *     npx tsx scripts/indexer/backfill-contracts.ts [--dry-run] [--from-height N]
@@ -32,19 +31,14 @@
  * CITRATE_RPC_FALLBACK, BACKFILL_RPC_RPS.
  */
 import { existsSync, readFileSync, writeFileSync, rmSync } from "node:fs";
-import { and, eq, isNotNull, isNull, or, sql, inArray } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { keccak256, type Address, type Hash, type Hex } from "viem";
-import { getDb, type Database } from "@/lib/db/client";
-import { contracts, receipts, transactions } from "@/lib/db/schema";
+import { getDb } from "@/lib/db/client";
+import { contracts } from "@/lib/db/schema";
 import { harnessClient } from "@/lib/harness/client";
-import {
-  ARACHNID_FACTORY,
-  arachnidDeployAddress,
-  resolveCandidates,
-  upsertContracts,
-  type ContractCandidate,
-} from "@/lib/indexer/contracts";
-import { bookNameFor, seedBookLabels } from "@/lib/indexer/contractLabels";
+import { backfillCreations, type BackfillCursor } from "@/lib/indexer/contractBackfill";
+import { seedBookLabels } from "@/lib/indexer/contractLabels";
+import type { ChainDb } from "@/lib/indexer/types";
 
 interface Args {
   dryRun: boolean;
@@ -101,12 +95,7 @@ function rateLimiter(rps: number) {
   };
 }
 
-interface Cursor {
-  height: number;
-  hash: string;
-}
-
-function readCursor(file: string): Cursor | null {
+function readCursor(file: string): BackfillCursor | null {
   if (!existsSync(file)) return null;
   try {
     const c = JSON.parse(readFileSync(file, "utf8"));
@@ -118,34 +107,9 @@ function readCursor(file: string): Cursor | null {
 
 const log = (...a: unknown[]) => console.log("[backfill-contracts]", ...a);
 
-/** Addresses / creation txs that already have every indexer-owned column filled. */
-async function completeSets(db: Database, addrs: string[], txs: string[]) {
-  const done = new Set<string>();
-  const doneTx = new Set<string>();
-  if (!addrs.length && !txs.length) return { done, doneTx };
-  const rows = await db
-    .select({ address: contracts.address, creationTx: contracts.creationTx })
-    .from(contracts)
-    .where(
-      and(
-        isNotNull(contracts.bytecodeHash),
-        isNotNull(contracts.creationTx),
-        or(
-          addrs.length ? inArray(contracts.address, addrs) : sql`false`,
-          txs.length ? inArray(contracts.creationTx, txs) : sql`false`,
-        ),
-      ),
-    );
-  for (const r of rows) {
-    done.add(r.address);
-    if (r.creationTx) doneTx.add(r.creationTx);
-  }
-  return { done, doneTx };
-}
-
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  const db = getDb();
+  const db = getDb() as unknown as ChainDb | null;
   if (!db) throw new Error("set DATABASE_URL (and DATABASE_CA_CERT for a TLS cluster)");
   const client = harnessClient();
   const limited = rateLimiter(Number(process.env.BACKFILL_RPC_RPS ?? 5));
@@ -165,87 +129,27 @@ async function main() {
 
   // 2. Scan indexed creation txs.
   if (args.resetCursor && existsSync(args.cursorFile)) rmSync(args.cursorFile);
-  let cursor: Cursor | null =
+  const start: BackfillCursor | null =
     args.fromHeight !== null ? { height: args.fromHeight, hash: "" } : readCursor(args.cursorFile);
-  if (cursor) log(`resuming after height=${cursor.height} hash=${cursor.hash || "(start of height)"}`);
-
-  let scanned = 0;
-  let written = 0;
-  let skipped = 0;
-  for (;;) {
-    const after = cursor
-      ? sql`(${transactions.blockHeight}, ${transactions.hash}) > (${cursor.height}, ${cursor.hash})`
-      : undefined;
-    const rows = await db
-      .select({
-        hash: transactions.hash,
-        from: transactions.from,
-        to: transactions.to,
-        blockHeight: transactions.blockHeight,
-        status: receipts.status,
-        contractAddress: receipts.contractAddress,
-      })
-      .from(transactions)
-      .leftJoin(receipts, eq(receipts.txHash, transactions.hash))
-      .where(
-        and(
-          isNotNull(transactions.blockHeight),
-          after,
-          args.toHeight !== null ? sql`${transactions.blockHeight} <= ${args.toHeight}` : undefined,
-          or(eq(transactions.to, ARACHNID_FACTORY), isNotNull(receipts.contractAddress)),
-        ),
-      )
-      .orderBy(transactions.blockHeight, transactions.hash)
-      .limit(args.pageSize);
-    if (!rows.length) break;
-    scanned += rows.length;
-
-    // Skip anything already complete (no RPC on a re-run).
-    const createAddrs = rows
-      .filter((r) => r.contractAddress && r.status !== 0)
-      .map((r) => (r.contractAddress as string).toLowerCase());
-    const factoryTxs = rows.filter((r) => r.to === ARACHNID_FACTORY && r.status !== 0).map((r) => r.hash.toLowerCase());
-    const { done, doneTx } = await completeSets(db, createAddrs, factoryTxs);
-
-    const candidates: ContractCandidate[] = [];
-    for (const r of rows) {
-      if (r.status === 0) continue; // reverted: nothing was created
-      const creator = r.from.toLowerCase();
-      const creationTx = r.hash.toLowerCase();
-      if (r.contractAddress) {
-        const address = r.contractAddress.toLowerCase();
-        if (done.has(address)) skipped++;
-        else candidates.push({ address, creator, creationTx, kind: "CREATE" });
-        continue;
-      }
-      if (doneTx.has(creationTx)) {
-        skipped++;
-        continue;
-      }
-      try {
-        const tx = await limited(() => client.getTransaction({ hash: r.hash as Hash }));
-        const address = arachnidDeployAddress(tx.input);
-        if (address) candidates.push({ address, creator, creationTx, kind: "CREATE2" });
-      } catch (err) {
-        warn(`getTransaction ${r.hash} failed: ${(err as Error).message} (re-run to retry)`);
-      }
-    }
-
-    // resolveCandidates calls getCode once per candidate; concurrency 1 keeps
-    // the limiter's spacing exact.
-    const resolved = await resolveCandidates(candidates, { getCode, nameFor: bookNameFor, concurrency: 1, warn });
-    if (!args.dryRun) written += await upsertContracts(db, resolved);
-    else {
-      written += resolved.length;
-      for (const c of resolved) log(`would record ${c.address} ${c.name ?? ""} tx=${c.creationTx}`);
-    }
-
-    const last = rows[rows.length - 1];
-    cursor = { height: last.blockHeight as number, hash: last.hash };
-    if (!args.dryRun) writeFileSync(args.cursorFile, JSON.stringify(cursor) + "\n");
-    log(`page done through height ${cursor.height}: scanned=${scanned} recorded=${written} skipped=${skipped}`);
-    if (rows.length < args.pageSize) break;
-  }
+  if (start) log(`resuming after height=${start.height} hash=${start.hash || "(start of height)"}`);
+  const scan = await backfillCreations(
+    db,
+    {
+      getTransaction: (hash: Hash) => limited(() => client.getTransaction({ hash })),
+      getCode,
+    },
+    {
+      cursor: start,
+      toHeight: args.toHeight,
+      pageSize: args.pageSize,
+      dryRun: args.dryRun,
+      saveCursor: (c) => writeFileSync(args.cursorFile, JSON.stringify(c) + "\n"),
+      warn,
+      log: (m) => log(m),
+    },
+  );
+  const { scanned, recorded: written, skipped, relinked } = scan;
+  log(`scan: scanned=${scanned} recorded=${written} skipped(complete)=${skipped} relinked=${relinked}`);
 
   // 3. Fill bytecode_hash where still missing (book rows, getCode failures).
   if (!args.skipCode) {
@@ -277,11 +181,19 @@ async function main() {
     log(`code: ${missing.length} row(s) missing bytecode_hash; ${filled} filled${args.dryRun ? " (dry run)" : ""}`);
   }
 
-  log(`done: scanned=${scanned} recorded=${written} skipped(complete)=${skipped} mode=${mode}`);
+  log(`done: scanned=${scanned} recorded=${written} skipped(complete)=${skipped} relinked=${relinked} mode=${mode}`);
+  if (scan.unresolved) {
+    const u = scan.unresolved;
+    console.error(
+      `[backfill-contracts] stopped at an unresolved creation: tx ${u.hash} (height ${u.blockHeight}): ${u.reason}. ` +
+        `The checkpoint is just before it; rerun to retry.`,
+    );
+    process.exitCode = 1;
+  }
 }
 
 main().then(
-  () => process.exit(0),
+  () => process.exit(process.exitCode ?? 0),
   (e) => {
     console.error("[backfill-contracts] fatal:", e);
     process.exit(1);

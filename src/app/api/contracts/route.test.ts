@@ -61,8 +61,8 @@ describe("GET /api/contracts", () => {
     const body = await res.json();
     expect(body.source).toBe("book");
     const hit = body.results.find((r: { name: string }) => r.name === "ModelRegistry");
-    expect(hit).toMatchObject({ address: MODEL_REGISTRY, verified: false });
-    expect(hit.creationTx).toMatch(/^0x[0-9a-f]{64}$/); // from the provenance ledger
+    // The book names addresses only; creation and verification come from the index.
+    expect(hit).toEqual({ address: MODEL_REGISTRY, name: "ModelRegistry", creationTx: null, verified: false, verification: "unverified" });
   });
 
   it("finds by address prefix", async () => {
@@ -87,17 +87,21 @@ describe("GET /api/contracts", () => {
     expect((await GET(req("/api/contracts?offset=1e999"))).status).toBe(400);
   });
 
-  it("serves the index when it has rows, fetching limit+1 to detect the next page", async () => {
+  it("serves the index when it has rows, fetching limit+1 to detect the next page; only a full match is verified", async () => {
     dbState.mode = "rows";
     dbState.rows = [
-      { address: "0x01", name: "A", creationTx: "0xt1", verified: true },
-      { address: "0x02", name: "B", creationTx: null, verified: false },
-      { address: "0x03", name: null, creationTx: null, verified: false },
+      { address: "0x01", name: "A", creationTx: "0xt1", matchType: "full" },
+      { address: "0x02", name: "B", creationTx: null, matchType: "partial" },
+      { address: "0x03", name: null, creationTx: null, matchType: null },
     ];
-    const body = await (await GET(req("/api/contracts?q=x&limit=2&offset=4"))).json();
-    expect(dbState.calls[0]).toEqual({ limit: 3, offset: 4 });
-    expect(body).toMatchObject({ source: "index", nextOffset: 6 });
-    expect(body.results).toEqual(dbState.rows.slice(0, 2));
+    const body = await (await GET(req("/api/contracts?q=x&limit=3&offset=4"))).json();
+    expect(dbState.calls[0]).toEqual({ limit: 4, offset: 4 });
+    expect(body).toMatchObject({ source: "index", nextOffset: null });
+    expect(body.results).toEqual([
+      { address: "0x01", name: "A", creationTx: "0xt1", verified: true, verification: "verified" },
+      { address: "0x02", name: "B", creationTx: null, verified: false, verification: "partial-match" },
+      { address: "0x03", name: null, creationTx: null, verified: false, verification: "unverified" },
+    ]);
   });
 
   it("falls back to the book when the index has no match yet, or errors (without leaking the error)", async () => {
