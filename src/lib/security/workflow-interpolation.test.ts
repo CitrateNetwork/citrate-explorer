@@ -13,8 +13,9 @@
  * controls below prove it fires.
  */
 import { describe, it, expect } from "vitest";
-import { readFileSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, relative } from "node:path";
 import { load } from "js-yaml";
 
 export interface Hit {
@@ -47,20 +48,61 @@ export function runScriptInterpolations(yaml: string): Hit[] {
   return hits;
 }
 
-const WORKFLOWS = join(process.cwd(), ".github", "workflows");
+const GITHUB = join(process.cwd(), ".github");
+const WORKFLOWS = join(GITHUB, "workflows");
 
-describe("workflow run: scripts never interpolate expressions", () => {
-  const files = readdirSync(WORKFLOWS).filter((f) => /\.ya?ml$/.test(f));
+/** Workflow files plus every local composite action manifest (action.yml / action.yaml) under .github. */
+export function workflowAndActionFiles(root: string): string[] {
+  const out: string[] = [];
+  const wf = join(root, "workflows");
+  if (existsSync(wf)) {
+    for (const f of readdirSync(wf)) if (/\.ya?ml$/.test(f)) out.push(join(wf, f));
+  }
+  const walk = (dir: string) => {
+    for (const name of readdirSync(dir)) {
+      const p = join(dir, name);
+      if (statSync(p).isDirectory()) walk(p);
+      else if (/^action\.ya?ml$/.test(name)) out.push(p);
+    }
+  };
+  if (existsSync(root)) walk(root);
+  return [...new Set(out)];
+}
+
+describe("workflow and composite action run: scripts never interpolate expressions", () => {
+  const files = workflowAndActionFiles(GITHUB);
 
   it("finds the workflow directory", () => {
-    expect(files.length).toBeGreaterThan(0);
+    expect(files.filter((f) => f.startsWith(WORKFLOWS)).length).toBeGreaterThan(0);
   });
 
   for (const f of files) {
-    it(`${f} has no \${{ }} inside a run: script`, () => {
-      expect(runScriptInterpolations(readFileSync(join(WORKFLOWS, f), "utf8"))).toEqual([]);
+    it(`${relative(process.cwd(), f)} has no \${{ }} inside a run: script`, () => {
+      expect(runScriptInterpolations(readFileSync(f, "utf8"))).toEqual([]);
     });
   }
+});
+
+describe("file discovery", () => {
+  it("includes local composite action manifests, not just workflows", () => {
+    const root = mkdtempSync(join(tmpdir(), "gh-"));
+    try {
+      mkdirSync(join(root, "workflows"));
+      mkdirSync(join(root, "actions", "setup"), { recursive: true });
+      writeFileSync(join(root, "workflows", "ci.yml"), "on: push\n");
+      writeFileSync(join(root, "workflows", "notes.txt"), "");
+      writeFileSync(
+        join(root, "actions", "setup", "action.yml"),
+        ["runs:", "  using: composite", "  steps:", "    - shell: bash", "      run: echo ${{ inputs.ref }}"].join("\n"),
+      );
+      const files = workflowAndActionFiles(root).map((f) => relative(root, f)).sort();
+      expect(files).toEqual([join("actions", "setup", "action.yml"), join("workflows", "ci.yml")]);
+      const action = readFileSync(join(root, "actions", "setup", "action.yml"), "utf8");
+      expect(runScriptInterpolations(action)).toEqual([{ path: "runs.steps[0].run", text: "echo ${{ inputs.ref }}" }]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("scanner negative controls", () => {

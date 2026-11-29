@@ -89,6 +89,18 @@ describe("soljson integrity check", () => {
     // Now the cache no longer matches the published digest and the fresh bytes do not either.
     await expect(ensureVerifiedBinary("0.8.26", cacheDir)).rejects.toThrow(/integrity check failed/);
   });
+
+  it("a stale cache does not block a valid upstream build: it is fetched, checked and replaces the cache", async () => {
+    const FRESH = `${PAYLOAD} /* republished build */`;
+    serve(keccak256(toBytes(PAYLOAD)), PAYLOAD);
+    await ensureVerifiedBinary("0.8.26", cacheDir);
+    serve(keccak256(toBytes(FRESH)), FRESH);
+    const bin = await ensureVerifiedBinary("0.8.26", cacheDir);
+    const fetched = vi.mocked(fetch).mock.calls.map(([u]) => String(u));
+    expect(fetched.some((u) => u.endsWith(`/${FILE}`))).toBe(true);
+    expect(readFileSync(bin.path, "utf8")).toBe(FRESH);
+    expect(evaluated()).toBe(0);
+  });
 });
 
 describe("release-list digest shape", () => {
