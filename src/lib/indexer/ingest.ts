@@ -1,6 +1,7 @@
 /**
  * Block ingestion (S-1 WP-1.3). Reads a block from live RPC and writes it — with
- * its DAG edges, transactions, receipts, and logs — into the index. DAG-native: uses
+ * its DAG edges, transactions, receipts, logs, and contract creations (CREATE +
+ * Arachnid CREATE2, see ./contracts.ts) — into the index. DAG-native: uses
  * the typed rpc.ts layer so `selected_parent_hash`, `merge_parent_hashes[]`, and
  * `blue_score` are first-class. Re-ingesting a block never duplicates rows.
  *
@@ -23,13 +24,14 @@
  * Data source (Rule 11): live Citrate RPC; written to Neon tables.
  */
 import { and, eq, ne, lte, inArray, sql } from "drizzle-orm";
-import type { Address, Hash, PublicClient } from "viem";
+import type { Address, Hash, Hex, PublicClient } from "viem";
 import { buildHarnessClient, harnessClient } from "@/lib/harness/client";
 import { getDagBlock, dagStats, isFinal, type DagBlock } from "@/lib/citrate/rpc";
 import type { DagStats } from "@/lib/citrate/dag";
 import { getDb } from "@/lib/db/client";
 import {
   blocks,
+  contracts,
   dagEdges,
   transactions,
   receipts,
@@ -42,6 +44,8 @@ import { decodeTransferLog, type RawLog } from "./transferDecode";
 import { getToken } from "@/lib/harness/ops";
 import type { ChainDb } from "./types";
 import { makeDagStatsCache } from "./dagStatsCache";
+import { contractCandidates, resolveCandidates, upsertContracts, type ContractRow, type CreationReceipt } from "./contracts";
+import { bookNameFor } from "./contractLabels";
 
 const big = (h?: string): string => (h ? BigInt(h).toString() : "0");
 
@@ -81,6 +85,11 @@ export interface ChainSource {
   finalityStats(): Promise<DagStats>;
   receipt(hash: Hash): Promise<IngestReceipt>;
   tokenMeta(address: Address): Promise<TokenMeta>;
+  /**
+   * eth_getCode at a height, to confirm a contract creation (./contracts.ts).
+   * A source without it records no contract creations.
+   */
+  code?(address: Address, height: number): Promise<Hex | undefined>;
 }
 
 /**
@@ -125,6 +134,7 @@ export function liveChainSource(
       };
     },
     tokenMeta: (address) => getToken(address),
+    code: (address, height) => client.getCode({ address, blockNumber: BigInt(height) }),
   };
 }
 
@@ -203,6 +213,7 @@ export async function ingestBlock(ref: number | "latest", opts: IngestOptions = 
     ),
   );
   const newTokens = await fetchNewTokens(db, source, transferRows);
+  const created = await readCreations(source, txs, fetched, block.height);
 
   let superseded = 0;
   await db.transaction(async (tx) => {
@@ -221,6 +232,22 @@ export async function ingestBlock(ref: number | "latest", opts: IngestOptions = 
       )
       .returning({ hash: blocks.hash });
     superseded = displaced.length;
+
+    // Reorg cleanup: a deployment recorded from a displaced block is no longer
+    // canonical. Drop its contracts row and the creating tx's link; if this block
+    // carries the same tx, step 8 records it again. Rows with no creation tx (book
+    // labels for genesis contracts) are untouched.
+    if (displaced.length) {
+      const displacedTxs = sql`(select lower(t.hash) from ${transactions} t where t.block_hash in (${sql.join(
+        displaced.map((d) => sql`${d.hash}`),
+        sql`, `,
+      )}))`;
+      await tx.delete(contracts).where(sql`${contracts.creationTx} in ${displacedTxs}`);
+      await tx
+        .update(transactions)
+        .set({ createdContract: null })
+        .where(inArray(transactions.blockHash, displaced.map((d) => d.hash)));
+    }
 
     // Reorg cleanup (RA-3): drop decoded transfers for displaced blocks so aggregates
     // (rich lists, token activity) never double-count across a reorg.
@@ -360,9 +387,62 @@ export async function ingestBlock(ref: number | "latest", opts: IngestOptions = 
     if (newTokens.length) {
       await tx.insert(tokens).values(newTokens).onConflictDoNothing();
     }
+
+    // 8. Contract creations by the txs this block owns, linked from transactions.created_contract.
+    //    In a savepoint (upsertContracts opens a nested transaction): a failure here is
+    //    logged and rolled back to the savepoint, and the block still lands; the
+    //    backfill records what was missed. It never wedges the height.
+    const ownedLc = new Set([...owned].map((h) => h.toLowerCase()));
+    const myContracts = created.filter((c) => c.creationTx !== null && ownedLc.has(c.creationTx));
+    if (myContracts.length) {
+      try {
+        await upsertContracts(tx as unknown as ChainDb, myContracts);
+      } catch (err) {
+        console.warn(`[indexer] contracts: block ${block.height}: contract write failed, left for the backfill: ${(err as Error).message}`);
+      }
+    }
   });
 
   return { persisted: true, height: block.height, hash: block.hash, txCount: txs.length, finalized, superseded };
+}
+
+/**
+ * The block's contract creations (top-level CREATE + Arachnid CREATE2), read
+ * before the write transaction like every other read. Best effort by design: a
+ * getCode failure is logged, a CREATE is still recorded from its receipt (with
+ * bytecode_hash left for the backfill) and an unconfirmed CREATE2 is dropped,
+ * so a code read never fails the height. `pnpm indexer:backfill-contracts`
+ * reconciles anything missed.
+ */
+async function readCreations(
+  source: ChainSource,
+  txs: NonNullable<DagBlock["raw"]["transactions"]>,
+  fetched: FetchedTx[],
+  height: number,
+): Promise<ContractRow[]> {
+  const code = source.code;
+  if (!code) return [];
+  const byHash = new Map<string, CreationReceipt>();
+  for (const f of fetched) {
+    byHash.set(f.hash.toLowerCase(), {
+      status: f.receipt.status === "success" ? 1 : 0,
+      contractAddress: f.receipt.contractAddress ?? null,
+    });
+  }
+  const candidates = contractCandidates(txs, byHash);
+  if (!candidates.length) return [];
+  return resolveCandidates(candidates, {
+    getCode: (address) => code.call(source, address, height),
+    // A label is never worth failing a height for.
+    nameFor: (address) => {
+      try {
+        return bookNameFor(address);
+      } catch {
+        return null;
+      }
+    },
+    warn: (m) => console.warn(`[indexer] contracts: block ${height}: ${m}`),
+  });
 }
 
 type TransferRow = { token: string; standard: string };

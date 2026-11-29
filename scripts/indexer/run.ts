@@ -43,6 +43,7 @@ import {
 } from "@/lib/indexer/ingest";
 import { HeightScheduler } from "@/lib/indexer/scheduler";
 import { getDb, isDbEnabled } from "@/lib/db/client";
+import { bookMatchesIndex, seedBookLabels } from "@/lib/indexer/contractLabels";
 import {
   checkGenesis,
   genesisRefusalMessage,
@@ -132,9 +133,35 @@ async function once() {
   );
 }
 
+/**
+ * Refresh `contracts.name` from the vendored 40204 address book once per start,
+ * so a deploy that ships a re-synced book re-labels without a manual step.
+ * One read + one batched upsert; failure is logged and never blocks ingestion.
+ */
+async function refreshContractLabels() {
+  const db = getDb();
+  if (!db) return;
+  try {
+    // Runs after the genesis guard; a book for another chain generation labels nothing.
+    const chain = await bookMatchesIndex(db);
+    if (!chain.ok) {
+      console.warn(`[indexer] contract labels skipped: the vendored book is for chain ${chain.bookGenesis}, the index for ${chain.indexGenesis}`);
+      return;
+    }
+    const r = await seedBookLabels(db, { warn: (m) => console.warn(`[indexer] ${m}`) });
+    console.log(
+      `[indexer] contract labels: ${r.total} book address(es), ${r.renamed} (re)labelled, ` +
+        `${r.unchanged} unchanged, ${r.conflicts.length} verified-name conflict(s) kept`,
+    );
+  } catch (err) {
+    console.warn(`[indexer] contract labels refresh failed: ${(err as Error).message}`);
+  }
+}
+
 async function loop() {
   await lockOrExit();
   await guardGenesisAtStart();
+  await refreshContractLabels();
   let lastGenesisCheck = Date.now();
   const start = await resumeHeight();
   const sched = new HeightScheduler({

@@ -16,6 +16,7 @@
     "typecheck": "tsc --noEmit",
     "indexer": "tsx scripts/indexer/run.ts",
     "indexer:once": "INDEXER_ONCE=1 tsx scripts/indexer/run.ts",
+    "indexer:backfill-contracts": "tsx scripts/indexer/backfill-contracts.ts",
     "indexer:reset": "tsx scripts/indexer/reset.ts",
     "verify:worker": "tsx scripts/verify/worker.ts",
     "verify:capture-fixtures": "node scripts/verify/capture-tool-fixtures.mjs",
