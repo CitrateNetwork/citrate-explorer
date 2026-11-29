@@ -14,6 +14,12 @@ export interface MemoryChain {
   head?: bigint;
   gas?: bigint | Error;
   historical?: boolean;
+  /**
+   * The node's advertised eth_getLogs limit: a request with
+   * `toBlock - fromBlock > maxBlockRange` is refused with -32005 and
+   * `data.maxBlockRange`, as citrate-chain does.
+   */
+  maxBlockRange?: number;
 }
 
 const lc = (a: string) => a.toLowerCase();
@@ -56,6 +62,13 @@ export function memoryReader(chain: MemoryChain): ChainReader & { getLogsCalls: 
       return chain.head ?? 5_000n;
     },
     async getLogs(req) {
+      if (chain.maxBlockRange !== undefined && req.toBlock - req.fromBlock > BigInt(chain.maxBlockRange)) {
+        getLogsCalls.push([req.fromBlock, req.toBlock]);
+        throw Object.assign(new Error("eth_getLogs range too large"), {
+          code: -32005,
+          data: { maxBlockRange: chain.maxBlockRange },
+        });
+      }
       if (req.toBlock - req.fromBlock + 1n > 1000n) throw new Error("eth_getLogs range too large");
       getLogsCalls.push([req.fromBlock, req.toBlock]);
       return (chain.logs ?? []).filter(
