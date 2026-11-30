@@ -87,10 +87,9 @@ export async function loadSupplyPage(i: SupplyPageInputs): Promise<SupplyPage> {
   if (i.baseFeeBurned === null)
     return unavailable("Base fees burned have no source covering every DAG block yet, so circulating supply is not shown.");
   try {
-    const snapshot = await readSupplySnapshot(i.transport, book, econ, {
-      blockNumber: i.baseFeeBurned.throughBlock,
-      baseFeeBurned: i.baseFeeBurned,
-    });
+    // State is read at the executed head (checked before and after); the base-fee figure must
+    // run through that same head.
+    const snapshot = await readSupplySnapshot(i.transport, book, econ, { baseFeeBurned: i.baseFeeBurned });
     const clock = await readClock(i.transport, econ, { blockNumber: snapshot.blockNumber });
     const view = buildSupplyView({ econ, book, snapshot, clock, t0: i.t0 });
     return { kind: "ready", view, html: renderSupplyDashboard(view) };

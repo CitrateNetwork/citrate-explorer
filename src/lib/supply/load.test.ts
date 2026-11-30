@@ -40,8 +40,8 @@ const testChain: Transport = async (method, params) => {
       throw new Error("unknown call");
     }
     case "eth_getBlockByNumber": {
-      const n = BigInt(params[0] as string);
-      return { number: hex(n), timestamp: hex(econ.secondsPerYear + n), baseFeePerGas: "0x0", gasUsed: "0x0" };
+      const n = params[0] === "latest" ? 1n : BigInt(params[0] as string);
+      return { number: hex(n), hash: word(n + 1n), timestamp: hex(econ.secondsPerYear + n) };
     }
     default:
       throw new Error(`method ${method} not served`);
