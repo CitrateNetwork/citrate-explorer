@@ -72,6 +72,8 @@ const CATALOG: Record<string, CatalogEntry> = {
   PatronageLedger: { category: "Governance / Treasury", purpose: "Cooperative patronage rail: non-transferable patronage units (compute x data quality) and the patronage-dividend accumulator. Carries no votes." },
   // Staking / Economic security
   NematocystSlashing: { category: "Staking / Economic security", purpose: "Slashing module for misbehaving providers/validators." },
+  // Archive notice: this entry describes a superseded tokenomics experiment; it is not the
+  // planned tokenomics, and final versions will be published before mainnet.
   MarketMakerAllocation: { category: "Staking / Economic security", purpose: "Allocates market-making incentives." },
   HeartbeatMonitor: { category: "Staking / Economic security", purpose: "Tracks provider liveness via heartbeats." },
   DisputeResolution: { category: "Staking / Economic security", purpose: "Resolves disputes over compute/inference results." },
