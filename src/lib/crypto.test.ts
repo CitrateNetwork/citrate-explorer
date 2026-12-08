@@ -46,6 +46,18 @@ describe("issued API keys (hash-only)", () => {
     expect(hash).not.toContain(key);
   });
 
+  it("AUTH-HARDEN: minted keys carry 256 random bits (43 base64url chars); legacy 192-bit keys still match", () => {
+    const k = generateApiKey();
+    expect(k).toMatch(/^cscan_[A-Za-z0-9_-]{43}$/);
+    expect(Buffer.from(k.slice("cscan_".length), "base64url")).toHaveLength(32);
+    expect(API_KEY_RE.test(`cscan_${"A".repeat(43)}`)).toBe(true);
+    // Keys issued before this change keep working (their stored hashes are unchanged).
+    expect(API_KEY_RE.test(`cscan_${"A".repeat(32)}`)).toBe(true);
+    for (const bad of [`cscan_${"A".repeat(42)}`, `cscan_${"A".repeat(44)}`, `cscan_${"A".repeat(33)}`]) {
+      expect(API_KEY_RE.test(bad)).toBe(false);
+    }
+  });
+
   it("API_KEY_RE is exact: prefix, 32 base64url chars, anchored", () => {
     const body = "A".repeat(32);
     expect(API_KEY_RE.test(`cscan_${body}`)).toBe(true);
