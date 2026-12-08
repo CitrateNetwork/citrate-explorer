@@ -13,6 +13,10 @@
 import { getDb } from "@/lib/db/client";
 import { liveGenesisRpc } from "@/lib/indexer/genesis";
 import { runReset } from "@/lib/indexer/reset";
+import { safeErrorFields } from "@/lib/db/safeError";
+import { installProcessGuard } from "@/lib/process/guard";
+
+installProcessGuard("indexer-reset");
 
 async function main(): Promise<number> {
   const db = getDb();
@@ -32,6 +36,7 @@ async function main(): Promise<number> {
 main()
   .then((code) => process.exit(code))
   .catch((err) => {
-    console.error("[indexer:reset] failed; the transaction rolled back, nothing was deleted:", err);
+    const { code, message } = safeErrorFields(err);
+    console.error(`[indexer:reset] failed; the transaction rolled back, nothing was deleted: ${code}: ${message}`);
     process.exit(1);
   });

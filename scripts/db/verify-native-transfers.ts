@@ -6,6 +6,9 @@
  */
 import { findNativeTransfers } from "@/lib/indexer/repository";
 import { resolveAmount, amountRange } from "@/lib/research/resolvers";
+import { fatal, installProcessGuard } from "@/lib/process/guard";
+
+installProcessGuard("verify-native-transfers");
 
 const log = (...a: unknown[]) => console.log(...a);
 
@@ -42,8 +45,5 @@ async function main() {
 
 main().then(
   () => process.exit(0),
-  (e) => {
-    console.error(e);
-    process.exit(1);
-  },
+  (e) => fatal("verify-native-transfers", "fatal", e),
 );

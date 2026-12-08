@@ -51,6 +51,16 @@ import {
   GENESIS_REFUSED_EXIT,
 } from "@/lib/indexer/genesis";
 import { acquireIndexerLock } from "@/lib/indexer/lock";
+import { backoffMs, safeErrorFields } from "@/lib/db/safeError";
+import { fatal, installProcessGuard } from "@/lib/process/guard";
+
+installProcessGuard("indexer");
+
+/** A caught error as `code: message`, bounded and redacted; never the error object. */
+const describe = (err: unknown) => {
+  const { code, message } = safeErrorFields(err);
+  return `${code}: ${message}`;
+};
 
 const POLL_MS = Number(process.env.INDEXER_POLL_MS ?? 2000);
 const ONCE = process.env.INDEXER_ONCE === "1";
@@ -102,7 +112,7 @@ async function guardGenesisAtStart(): Promise<void> {
     try {
       return await guardGenesis();
     } catch (err) {
-      console.error(`[indexer] genesis check failed (retrying in ${delay} ms): ${(err as Error).message}`);
+      console.error(`[indexer] genesis check failed (retrying in ${delay} ms): ${describe(err)}`);
       if (ONCE) throw err;
       await sleep(delay);
     }
@@ -154,7 +164,7 @@ async function refreshContractLabels() {
         `${r.unchanged} unchanged, ${r.conflicts.length} verified-name conflict(s) kept`,
     );
   } catch (err) {
-    console.warn(`[indexer] contract labels refresh failed: ${(err as Error).message}`);
+    console.warn(`[indexer] contract labels refresh failed: ${describe(err)}`);
   }
 }
 
@@ -172,6 +182,7 @@ async function loop() {
   });
   const db = getDb();
   let cursor = sched.contiguousThrough();
+  let tickFailures = 0;
   console.log(
     `[indexer] resuming at height ${start}; db=${db ? "postgres" : "dry"}; poll=${POLL_MS}ms parallel=${PARALLEL} retry=${RETRY_BASE_MS}..${RETRY_MAX_MS}ms`,
   );
@@ -196,7 +207,7 @@ async function loop() {
           } else {
             const { attempts, retryInMs } = sched.failed(h);
             console.error(
-              `[indexer] block ${h} failed (attempt ${attempts}, retry in ${retryInMs} ms): ${(r.reason as Error).message}`,
+              `[indexer] block ${h} failed (attempt ${attempts}, retry in ${retryInMs} ms): ${describe(r.reason)}`,
             );
           }
         }
@@ -210,14 +221,14 @@ async function loop() {
         const f = await reconcileFinality();
         if (f) console.log(`[indexer] finalized ${f} block(s)`);
       }
+      tickFailures = 0;
     } catch (err) {
-      console.error("[indexer] tick error:", (err as Error).message);
+      // The database or RPC is down: back off; the pool reconnects on the next query.
+      tickFailures++;
+      console.error(`[indexer] tick error (failure ${tickFailures}): ${describe(err)}`);
     }
-    await sleep(POLL_MS);
+    await sleep(backoffMs(tickFailures, POLL_MS, Math.max(POLL_MS, 60_000)));
   }
 }
 
-(ONCE ? once() : loop()).catch((err) => {
-  console.error("[indexer] fatal:", err);
-  process.exit(1);
-});
+(ONCE ? once() : loop()).catch((err) => fatal("indexer", "fatal", err));

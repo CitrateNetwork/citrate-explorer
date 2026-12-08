@@ -9,6 +9,7 @@
  */
 import { hostname } from "os";
 import { log } from "@/lib/api/log";
+import { backoffMs, safeErrorFields } from "@/lib/db/safeError";
 import { applySimilar, processJob, type JobDeps } from "./job";
 import { claimNextJob, enqueueJob, finishJob, getState, legacyRecords, listCreations, releaseJob, setState } from "./store";
 import { RequestError, fromApiJson } from "./request";
@@ -49,7 +50,7 @@ export async function runOnce(deps: JobDeps, opts: WorkerOptions = {}): Promise<
     log.info("verify.job", { id: job.id, kind: job.kind, status: r.status, code: r.code });
   } catch (e) {
     // Transient (RPC, DB, compiler download): hand it back unless out of attempts.
-    log.warn("verify.job_error", { id: job.id, attempt: job.attempts, error: (e as Error).message });
+    log.warn("verify.job_error", { id: job.id, attempt: job.attempts, ...errorFields(e) });
     if (job.attempts >= o.maxAttempts) {
       await finishJob(deps.db, job.id, o.workerId, {
         status: "fail",
@@ -107,18 +108,37 @@ export async function requeueLegacy(deps: JobDeps, limit = 500): Promise<number>
 }
 
 /** Run until `signal` aborts. */
-export async function runWorker(deps: JobDeps, opts: WorkerOptions & { idleMs?: number; signal?: AbortSignal } = {}): Promise<void> {
+/** Log fields for a caught error: a code and a bounded, redacted message, never the object. */
+function errorFields(e: unknown): { error: string; code: string } {
+  const { code, message } = safeErrorFields(e);
+  return { error: message, code };
+}
+
+/**
+ * Run until `signal` aborts. A loop error (the database restarting, a dropped
+ * connection) backs off exponentially from `idleMs` up to `maxBackoffMs`; the pool
+ * reconnects on the next query, and the first good pass resets the backoff.
+ */
+export async function runWorker(
+  deps: JobDeps,
+  opts: WorkerOptions & { idleMs?: number; maxBackoffMs?: number; signal?: AbortSignal } = {},
+): Promise<void> {
   const o = defaults(opts);
   const idleMs = opts.idleMs ?? 2000;
+  const maxBackoffMs = Math.max(idleMs, opts.maxBackoffMs ?? 60_000);
+  let failures = 0;
   while (!opts.signal?.aborted) {
-    let state: "processed" | "idle";
+    let delay = 0;
     try {
-      state = await runOnce(deps, o);
+      const state = await runOnce(deps, o);
       if (state === "idle") await sweepNewCreations(deps, o.sweepBatch);
+      failures = 0;
+      if (state === "idle") delay = idleMs;
     } catch (e) {
-      log.warn("verify.loop_error", { error: (e as Error).message });
-      state = "idle";
+      failures++;
+      delay = backoffMs(failures, idleMs, maxBackoffMs);
+      log.warn("verify.loop_error", { ...errorFields(e), failures, retryInMs: delay });
     }
-    if (state === "idle") await new Promise((r) => setTimeout(r, idleMs));
+    if (delay > 0) await new Promise((r) => setTimeout(r, delay));
   }
 }
