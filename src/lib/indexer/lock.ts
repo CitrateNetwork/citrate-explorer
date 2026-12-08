@@ -8,6 +8,7 @@
  */
 import pg from "pg";
 import { dbSslOptions } from "@/lib/db/client";
+import { safeErrorFields } from "@/lib/db/safeError";
 
 /** Advisory-lock key shared by the indexer and the reset command. */
 export const INDEXER_LOCK_KEY = 402040001;
@@ -26,6 +27,14 @@ export async function acquireIndexerLock(
 ): Promise<IndexerLock | null> {
   if (!connectionString) throw new Error("DATABASE_URL is not set");
   const client = new pg.Client({ connectionString, ssl: dbSslOptions() });
+  // Listen from the start: an 'error' with no listener crashes the process and prints the client.
+  // A dropped connection drops the lock: once held, fail loudly rather than keep writing unlocked.
+  let held = false;
+  client.on("error", (err) => {
+    const { code, message } = safeErrorFields(err);
+    console.error(`[indexer] indexer-lock connection error (${code}): ${message}${held ? "; exiting" : ""}`);
+    if (held) process.exit(1);
+  });
   await client.connect();
   try {
     const { rows } = await client.query<{ ok: boolean }>("select pg_try_advisory_lock($1) as ok", [INDEXER_LOCK_KEY]);
@@ -37,13 +46,10 @@ export async function acquireIndexerLock(
     await client.end();
     throw e;
   }
-  // A dropped connection drops the lock: fail loudly rather than keep writing unlocked.
-  client.on("error", (err) => {
-    console.error(`[indexer] lost the indexer-lock connection: ${err.message}; exiting`);
-    process.exit(1);
-  });
+  held = true;
   return {
     async release() {
+      held = false;
       await client.query("select pg_advisory_unlock($1)", [INDEXER_LOCK_KEY]);
       await client.end();
     },

@@ -40,6 +40,9 @@ import { backfillCreations, BackfillRefused, boundGenesis, type BackfillCursor }
 import { GENESIS_REFUSED_EXIT, liveGenesisRpc } from "@/lib/indexer/genesis";
 import { bookMatchesIndex, seedBookLabels } from "@/lib/indexer/contractLabels";
 import type { ChainDb } from "@/lib/indexer/types";
+import { fatal, installProcessGuard } from "@/lib/process/guard";
+
+installProcessGuard("backfill-contracts");
 
 interface Args {
   dryRun: boolean;
@@ -216,7 +219,6 @@ main().then(
       console.error("[backfill-contracts] refused:", e.message);
       process.exit(GENESIS_REFUSED_EXIT);
     }
-    console.error("[backfill-contracts] fatal:", e);
-    process.exit(1);
+    fatal("backfill-contracts", "fatal", e);
   },
 );

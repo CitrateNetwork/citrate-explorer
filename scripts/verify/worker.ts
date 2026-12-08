@@ -22,6 +22,9 @@ import { liveChainReader } from "@/lib/verify/chain";
 import { sandboxedCompiler, compileLimitsFromEnv } from "@/lib/verify/sandbox";
 import { requeueLegacy, runOnce, runWorker } from "@/lib/verify/worker";
 import { log } from "@/lib/api/log";
+import { fatal, installProcessGuard } from "@/lib/process/guard";
+
+installProcessGuard("verify");
 
 async function main() {
   const db = getDb();
@@ -55,8 +58,5 @@ async function main() {
 
 main().then(
   () => process.exit(0),
-  (e) => {
-    console.error(e);
-    process.exit(1);
-  },
+  (e) => fatal("verify", "fatal", e),
 );

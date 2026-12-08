@@ -11,6 +11,8 @@
  */
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import pg from "pg";
+import { log } from "@/lib/api/log";
+import { safeErrorFields } from "./safeError";
 import * as schema from "./schema";
 
 export type Database = NodePgDatabase<typeof schema>;
@@ -34,6 +36,21 @@ export function dbSslOptions(env: NodeJS.ProcessEnv = process.env): pg.PoolConfi
   return undefined;
 }
 
+/**
+ * Keeps a database error (a failover, a maintenance restart, a dropped socket)
+ * from crashing the process, and from printing the client: the pool and every
+ * client it opens get an 'error' listener that logs only a code and a redacted
+ * message. The pool drops a broken client and opens a new one on the next
+ * query, so callers reconnect by retrying (with their own backoff).
+ */
+export function hardenPool<P extends pg.Pool>(pool: P, label = "db"): P {
+  pool.on("error", (err) => log.warn(`${label}.pool_error`, safeErrorFields(err)));
+  pool.on("connect", (client) => {
+    client.on("error", (err) => log.warn(`${label}.client_error`, safeErrorFields(err)));
+  });
+  return pool;
+}
+
 export function getDb(): Database | null {
   if (cached !== undefined) return cached;
   const url = process.env.DATABASE_URL;
@@ -41,7 +58,7 @@ export function getDb(): Database | null {
     cached = null;
     return cached;
   }
-  const pool = new pg.Pool({ connectionString: url, ssl: dbSslOptions() });
+  const pool = hardenPool(new pg.Pool({ connectionString: url, ssl: dbSslOptions() }));
   cached = drizzle(pool, { schema });
   return cached;
 }

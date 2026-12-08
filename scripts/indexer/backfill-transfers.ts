@@ -15,6 +15,9 @@ import { getDb } from "@/lib/db/client";
 import { tokenTransfers, tokens, logs as logsTable, transactions } from "@/lib/db/schema";
 import { decodeTransferLog, isTransferLog, type RawLog } from "@/lib/indexer/transferDecode";
 import { getToken } from "@/lib/harness/ops";
+import { fatal, installProcessGuard } from "@/lib/process/guard";
+
+installProcessGuard("backfill-transfers");
 
 const log = (...a: unknown[]) => console.log(...a);
 
@@ -90,4 +93,4 @@ async function main() {
   if (inserted === 0) log("(no ERC-20/721/1155 Transfer events in the indexed logs yet — token_transfers stays empty, correctly.)");
 }
 
-main().then(() => process.exit(0), (e) => { console.error(e); process.exit(1); });
+main().then(() => process.exit(0), (e) => fatal("backfill-transfers", "fatal", e));
