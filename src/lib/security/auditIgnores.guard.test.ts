@@ -77,3 +77,17 @@ describe("overridden advisories stay fixed in the lockfile", () => {
     expect(versions.filter((v) => v.startsWith("1.") && cmp(v, "1.16.2") < 0)).toEqual([]);
   });
 });
+
+describe("2026-12-08 overrides stay in force (cross-spawn, ws)", () => {
+  it("cross-spawn resolves to >=7.1.1 (critical + 2 high advisories, eslint path)", () => {
+    const versions = lockedVersions("cross-spawn");
+    expect(versions.length).toBeGreaterThan(0);
+    for (const v of versions) expect(cmp(v, "7.1.1"), v).toBeGreaterThanOrEqual(0);
+  });
+  it("ws resolves to >=7.5.14 on 7.x and >=8.23.0 on 8.x (WalletConnect path)", () => {
+    for (const v of lockedVersions("ws")) {
+      if (v.startsWith("7.")) expect(cmp(v, "7.5.14"), v).toBeGreaterThanOrEqual(0);
+      if (v.startsWith("8.")) expect(cmp(v, "8.23.0"), v).toBeGreaterThanOrEqual(0);
+    }
+  });
+});
