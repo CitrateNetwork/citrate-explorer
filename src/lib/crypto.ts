@@ -123,16 +123,21 @@ export function openForUser(
 
 // --- Our issued API keys: hash-only, never recoverable ----------------------
 
-/** Generates a fresh API key (shown to the user exactly once): `cscan_` + 24 random bytes, base64url. */
+/**
+ * Generates a fresh API key (shown to the user exactly once): `cscan_` + 32 random bytes (256
+ * bits, the federation floor for secrets; AUTH-HARDEN 2026-12-08), base64url (43 chars).
+ */
 export function generateApiKey(): string {
-  return `cscan_${randomBytes(24).toString("base64url")}`;
+  return `cscan_${randomBytes(32).toString("base64url")}`;
 }
 
 /**
- * The exact shape generateApiKey emits. Callers MUST check a presented key against this before
+ * The exact shapes of issued keys. Callers MUST check a presented key against this before
  * hashing it: the key hash is a deliberately expensive KDF, and it must never run on arbitrary input.
+ * 43 chars: keys minted now (256-bit). 32 chars: keys minted before 2026-12-08 (192-bit), still
+ * honoured so existing integrations keep working; members can rotate them from the keys page.
  */
-export const API_KEY_RE = /^cscan_[A-Za-z0-9_-]{32}$/;
+export const API_KEY_RE = /^cscan_(?:[A-Za-z0-9_-]{43}|[A-Za-z0-9_-]{32})$/;
 
 /** True when API_KEY_PEPPER is set, i.e. API keys can be hashed. Callers answer 503 otherwise. */
 export function apiKeyPepperConfigured(): boolean {
@@ -165,7 +170,8 @@ function requirePepper(): string {
  * Stored form of an issued API key: scrypt(key, salt = server pepper), 32 bytes, hex.
  *
  * A memory-hard KDF keyed by the required server pepper: a database read is not attackable offline
- * without the pepper and is costly even with it. Keys are 192-bit random tokens, so a modest cost
+ * without the pepper and is costly even with it. Keys are 256-bit random tokens (192-bit before
+ * 2026-12-08), so a modest cost
  * (N=2^12, 4 MiB) is ample; the KDF is defence in depth, not the source of key strength. It runs asynchronously (libuv threadpool, not the event loop), and only on keys
  * that match API_KEY_RE after the caller's per-IP key-check budget (lib/api/keys.ts). Hashes stored
  * by earlier releases cannot be converted (raw keys are never stored); migration 0004 retires them.
