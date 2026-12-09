@@ -156,7 +156,9 @@ describe("verifyIdentityToken", () => {
     srv.setKeys([authority().rsa.jwk, small.jwk]);
     try {
       const { idToken, pqSig } = signDual(claims(), { rsa: small });
-      const e = await refusal(verifyIdentityToken(idToken, pqSig, expect_(), testPins()));
+      // A distinct URL: the verifier caches the JWKS (and rate-limits refetches) per URL.
+      const fresh = { ...expect_(), jwksUrl: `${srv.jwksUrl}?case=rsa2048` };
+      const e = await refusal(verifyIdentityToken(idToken, pqSig, fresh, testPins()));
       expect(e.message).toMatch(/at least 3072/);
     } finally {
       srv.setKeys([authority().rsa.jwk]);

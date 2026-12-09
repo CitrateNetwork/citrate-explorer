@@ -114,12 +114,34 @@ describe("login CSRF on /api/auth/session (PBA-L3c-017)", () => {
   });
 
   it("the real callback shape (same-origin JSON) still sets the cookie", async () => {
-    const { POST } = await import("@/app/api/auth/session/route");
-    const res = await POST(
-      req("POST", "http://x/api/auth/session", { "content-type": "application/json", origin: "http://x", "sec-fetch-site": "same-origin" }, { id_token: jwt({ sub: "a", exp: 9999999999 }) }),
-    );
-    expect(res.status).toBe(200);
-    expect(res.headers.get("set-cookie")).toContain("citrate_oidc_id=");
+    // CONSUMER-VERIFIERS: the route now verifies the dual-signed token (RS256 +
+    // pinned ML-DSA-65) before setting cookies, so the callback shape carries a real
+    // token from a loopback test authority whose ML-DSA key is pinned for this case.
+    const fx = await import("@/lib/auth/__fixtures__/dualToken");
+    const srv = await fx.startAuthorityServer();
+    const env = { ...process.env };
+    try {
+      vi.resetModules();
+      vi.doMock("@/lib/auth/identity-pq-pin", () => ({ IDENTITY_PQ_PIN: fx.authority().pq.pin }));
+      process.env.OIDC_ISSUER = "https://auth.citrate.test";
+      process.env.OIDC_AUDIENCE = "citrate-explorer";
+      process.env.OIDC_JWKS_URL = srv.jwksUrl;
+      const t = fx.signDual({ iss: "https://auth.citrate.test", aud: "citrate-explorer", sub: "a", exp: 9999999999 });
+      const { POST } = await import("@/app/api/auth/session/route");
+      const res = await POST(
+        req("POST", "http://x/api/auth/session", { "content-type": "application/json", origin: "http://x", "sec-fetch-site": "same-origin" }, { id_token: t.idToken, citrate_pq_sig: t.pqSig }),
+      );
+      expect(res.status).toBe(200);
+      expect(res.headers.get("set-cookie")).toContain("citrate_oidc_id=");
+    } finally {
+      vi.doUnmock("@/lib/auth/identity-pq-pin");
+      vi.resetModules();
+      for (const k of ["OIDC_ISSUER", "OIDC_AUDIENCE", "OIDC_JWKS_URL"]) {
+        if (env[k] === undefined) delete process.env[k];
+        else process.env[k] = env[k];
+      }
+      await srv.close();
+    }
   });
 
   it("refresh refuses a foreign Origin without Sec-Fetch-Site", async () => {
