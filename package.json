@@ -27,6 +27,8 @@
     "contracts:test": "forge test",
     "sync-addresses": "node scripts/sync-addresses.mjs",
     "sync-addresses:check": "node scripts/sync-addresses.mjs --check",
+    "sync-supply-dashboard": "node scripts/sync-supply-dashboard.mjs",
+    "sync-supply-dashboard:check": "node scripts/sync-supply-dashboard.mjs --check",
     "contract:signatures": "tsx scripts/contract/gen-signatures.ts",
     "contract:fixture": "node scripts/contract/build-fixture.mjs"
   },
