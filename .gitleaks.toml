@@ -11,3 +11,7 @@ useDefault = true
 description = "Public EVM addresses (0x + 40 hex) are not secrets"
 regexTarget = "secret"
 regexes = ['''^0x[0-9a-fA-F]{40}$''']
+
+[[allowlists]]
+description = "CONSUMER-VERIFIERS: citrate-pqc golden/jws-dual-v1.json vendored as a test fixture, a dual-signed TEST id_token (public halves only, keys discarded at generation) that the default jwt rule matches. Exact path, no wildcard; no rule is disabled."
+paths = ['''^src/lib/auth/__fixtures__/jws-dual-v1\.json$''']

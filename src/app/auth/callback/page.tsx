@@ -5,7 +5,9 @@
  * the Citrate authority redirects here with `?code&state`; we verify the CSRF
  * state, exchange the code (with the stored PKCE verifier) for tokens at the
  * discovered token endpoint, then hand the id_token + access_token to
- * POST /api/auth/session, which sets httpOnly SameSite=Strict cookies
+ * POST /api/auth/session (with the detached ML-DSA-65 signature `citrate_pq_sig`
+ * from the same /token response), which verifies both halves and sets
+ * httpOnly SameSite=Strict cookies
  * (FUA-EXPLORER-04 — tokens never touch web storage; page script can't read
  * them). Public-client exchange (no client secret). Inert in mock mode.
  */
@@ -59,6 +61,9 @@ export default function AuthCallback() {
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
             id_token: idToken,
+            // CONSUMER-VERIFIERS: the detached ML-DSA-65 half; the server refuses
+            // an identity token without it.
+            citrate_pq_sig: tok.citrate_pq_sig,
             access_token: tok.access_token || undefined,
             // TD-9: present when the authority granted offline_access — enables
             // silent rotating renewal so the session outlives the 1h id token.

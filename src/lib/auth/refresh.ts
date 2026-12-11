@@ -12,12 +12,16 @@ import {
   decodeJwtPayload,
   looksLikeJwt,
   looksLikeOpaqueToken,
+  looksLikePqSig,
+  pqSigCookies,
   serializeAuthCookie,
 } from "./cookies";
 
 /** A token endpoint response (authorization_code or refresh_token grant). */
 export interface TokenResponse {
   id_token?: unknown;
+  /** CONSUMER-VERIFIERS: the detached ML-DSA-65 half of the id_token. */
+  citrate_pq_sig?: unknown;
   access_token?: unknown;
   refresh_token?: unknown;
 }
@@ -37,7 +41,10 @@ export function cookieMaxAge(exp: number, now: number): number {
 /**
  * Build the Set-Cookie headers + decoded display claims for a token response.
  * `id_token` must be a JWT; `access_token`/`refresh_token` are opaque (the
- * authority issues opaque tokens). Returns null if the id_token is malformed.
+ * authority issues opaque tokens). Returns null if the id_token or its
+ * detached ML-DSA-65 signature (`citrate_pq_sig`) is missing or malformed.
+ * PURE shape transform: the caller (the refresh route) must have VERIFIED both
+ * halves with verifyIdentityToken first.
  */
 export function buildSessionCookies(
   tokens: TokenResponse,
@@ -46,6 +53,8 @@ export function buildSessionCookies(
 ): BuiltSession | null {
   const idToken = typeof tokens.id_token === "string" ? tokens.id_token : null;
   if (!idToken || !looksLikeJwt(idToken)) return null;
+  const pqSig = looksLikePqSig(tokens.citrate_pq_sig) ? tokens.citrate_pq_sig : null;
+  if (!pqSig) return null;
   const accessToken =
     typeof tokens.access_token === "string" ? tokens.access_token : null;
   const refreshToken =
@@ -55,7 +64,7 @@ export function buildSessionCookies(
   const exp = typeof claims.exp === "number" ? claims.exp : now + 3600;
   const maxAge = cookieMaxAge(exp, now);
 
-  const setCookies = [serializeAuthCookie(ID_COOKIE, idToken, maxAge)];
+  const setCookies = [serializeAuthCookie(ID_COOKIE, idToken, maxAge), ...pqSigCookies(pqSig, maxAge)];
   if (accessToken && looksLikeOpaqueToken(accessToken)) {
     setCookies.push(serializeAuthCookie(ACCESS_COOKIE, accessToken, maxAge));
   }

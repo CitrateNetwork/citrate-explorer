@@ -29,10 +29,12 @@ jobs:
         # No `version:` here: the action reads package.json `packageManager`,
         # the single source of the pnpm version (also used by dependabot).
 
+      # Node 24: identity-token verification needs node:crypto ML-DSA-65
+      # (Node 24.7+, OpenSSL 3.5); package.json engines selects the same runtime.
       - name: Set up Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: '20'
+          node-version: '24'
           cache: pnpm
 
       - name: Install deps

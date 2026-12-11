@@ -42,10 +42,12 @@ jobs:
         # No `version:` here: the action reads package.json `packageManager`,
         # the single source of the pnpm version (also used by dependabot).
 
+      # Node 24: the suite includes the ML-DSA-65 identity-token tests
+      # (node:crypto, Node 24.7+), same as ci.yml and package.json engines.
       - name: Set up Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: '20'
+          node-version: '24'
           cache: pnpm
 
       - name: Install deps

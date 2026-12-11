@@ -4,12 +4,15 @@
  * The OIDC tokens used to live in localStorage — readable by ANY injected
  * script. They now live in httpOnly cookies that scripts can never read:
  *
- *  - POST   {"id_token", "access_token"?} → sets the cookies. Called once by
- *    /auth/callback right after the PKCE code exchange. The handler only
- *    checks JWT SHAPE + caps size; real verification (signature, iss, aud,
- *    exp against the authority JWKS) happens on EVERY request in
- *    `verifySession` — the trust model is unchanged from the Bearer header.
- *  - DELETE → clears both cookies (server-side logout) and best-effort ends
+ *  - POST   {"id_token", "citrate_pq_sig", "access_token"?, "refresh_token"?}
+ *    → sets the cookies. Called once by /auth/callback right after the PKCE
+ *    code exchange. CONSUMER-VERIFIERS: the handler VERIFIES the identity token
+ *    before setting anything (RS256 under the authority JWKS AND ML-DSA-65
+ *    under the pinned key, then iss/aud/exp); a missing or failing half is a
+ *    401 with no cookies. The detached ML-DSA-65 signature is stored in two
+ *    httpOnly halves next to the id cookie, and `verifySession` re-verifies
+ *    both halves on EVERY request.
+ *  - DELETE → clears the auth cookies (incl. the ML-DSA-65 halves) (server-side logout) and best-effort ends
  *    the session AT THE AUTHORITY with the access token (which the client can
  *    no longer do itself — it can't read the httpOnly cookie).
  *  - GET    → UI hydration: {authenticated, sub, walletAddress} DECODED (not
@@ -30,7 +33,10 @@ import {
   looksLikeOpaqueToken,
   serializeAuthCookie,
   clearAuthCookie,
+  pqSigCookies,
+  clearPqSigCookies,
 } from "@/lib/auth/cookies";
+import { identityConfig, logIdentityRefusal, verifyIdentityToken } from "@/lib/auth/identity-token";
 import { serverOidcEndpoints, serverClientId } from "@/lib/auth/discovery.server";
 import { checkSameOrigin } from "@/lib/security/sameOrigin";
 
@@ -42,7 +48,12 @@ export async function POST(req: Request): Promise<Response> {
   // and a mandatory browser signal) — closes login CSRF and same-site forgery.
   const csrf = checkSameOrigin(req, { requireJson: true, requireBrowserSignal: true });
   if (csrf) return csrf;
-  let body: { id_token?: unknown; access_token?: unknown; refresh_token?: unknown };
+  let body: {
+    id_token?: unknown;
+    citrate_pq_sig?: unknown;
+    access_token?: unknown;
+    refresh_token?: unknown;
+  };
   try {
     body = await req.json();
   } catch {
@@ -63,15 +74,27 @@ export async function POST(req: Request): Promise<Response> {
     return Response.json({ error: "refresh_token is malformed" }, { status: 400 });
   }
 
+  // CONSUMER-VERIFIERS: verify BOTH halves (and iss/aud/exp) before any cookie.
+  const pqSig = typeof body.citrate_pq_sig === "string" ? body.citrate_pq_sig : null;
+  const cfg = identityConfig();
+  let claims: Record<string, unknown>;
+  try {
+    if (!cfg) throw new Error("identity verification is not configured");
+    claims = await verifyIdentityToken(idToken, pqSig, cfg);
+  } catch (e) {
+    logIdentityRefusal("session-establish", e);
+    return Response.json({ error: "identity token refused" }, { status: 401 });
+  }
+
   // Cookie lifetime tracks the token's own exp (capped at 24h, floor 60s);
-  // the per-request JWKS verification is still what actually enforces expiry.
-  const claims = decodeJwtPayload(idToken);
+  // the per-request verification is still what actually enforces expiry.
   const now = Math.floor(Date.now() / 1000);
-  const exp = typeof claims?.exp === "number" ? claims.exp : now + 3600;
+  const exp = typeof claims.exp === "number" ? claims.exp : now + 3600;
   const maxAge = Math.min(Math.max(exp - now, 60), 24 * 3600);
 
   const headers = new Headers({ "content-type": "application/json" });
   headers.append("set-cookie", serializeAuthCookie(ID_COOKIE, idToken, maxAge));
+  for (const c of pqSigCookies(pqSig as string, maxAge)) headers.append("set-cookie", c);
   if (accessToken) {
     headers.append("set-cookie", serializeAuthCookie(ACCESS_COOKIE, accessToken, maxAge));
   }
@@ -157,5 +180,6 @@ export async function DELETE(req: Request): Promise<Response> {
   headers.append("set-cookie", clearAuthCookie(ID_COOKIE));
   headers.append("set-cookie", clearAuthCookie(ACCESS_COOKIE));
   headers.append("set-cookie", clearAuthCookie(REFRESH_COOKIE));
+  for (const c of clearPqSigCookies()) headers.append("set-cookie", c);
   return new Response(JSON.stringify({ ok: true }), { status: 200, headers });
 }

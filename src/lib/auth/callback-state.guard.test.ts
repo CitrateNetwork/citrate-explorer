@@ -28,4 +28,11 @@ describe("OIDC callback state check", () => {
     expect(page).toMatch(/expectedState\s*=\s*sessionStorage\.getItem\("citrate\.auth\.oidc\.state"\)/);
     expect(page).toMatch(/sessionStorage\.removeItem\("citrate\.auth\.oidc\.state"\)/);
   });
+
+  // CONSUMER-VERIFIERS: the server refuses an id_token without its ML-DSA-65 half,
+  // so the callback must hand the /token response's citrate_pq_sig to the session route.
+  it("forwards the detached ML-DSA-65 signature (citrate_pq_sig) to /api/auth/session", () => {
+    const sessionPost = page.slice(page.indexOf('fetch("/api/auth/session"'));
+    expect(sessionPost).toMatch(/citrate_pq_sig:\s*tok\.citrate_pq_sig/);
+  });
 });

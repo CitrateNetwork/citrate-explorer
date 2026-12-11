@@ -5,8 +5,10 @@
  * and re-sets all three cookies. The refresh token never reaches page script.
  *
  *  - POST → renew. 200 {ok, exp, sub, walletAddress} on success; 401 (cookies
- *    cleared) when there is no refresh token or the authority rejects it
- *    (expired / revoked / rotated away).
+ *    cleared) when there is no refresh token, the authority rejects it
+ *    (expired / revoked / rotated away), or the refreshed id_token does not
+ *    verify under BOTH RS256 and the pinned ML-DSA-65 key (CONSUMER-VERIFIERS;
+ *    a missing `citrate_pq_sig` is refused the same way).
  *
  * CSRF: cookies are SameSite=Strict; the mutating verb goes through
  * checkSameOrigin (same posture as /api/auth/session).
@@ -17,7 +19,9 @@ import {
   ACCESS_COOKIE,
   cookieValue,
   clearAuthCookie,
+  clearPqSigCookies,
 } from "@/lib/auth/cookies";
+import { identityConfig, logIdentityRefusal, verifyIdentityToken } from "@/lib/auth/identity-token";
 import { buildSessionCookies, claimNames } from "@/lib/auth/refresh";
 import { serverOidcEndpoints, serverClientId } from "@/lib/auth/discovery.server";
 import { checkSameOrigin } from "@/lib/security/sameOrigin";
@@ -30,6 +34,7 @@ function clearedResponse(status: number, error: string): Response {
   headers.append("set-cookie", clearAuthCookie(ID_COOKIE));
   headers.append("set-cookie", clearAuthCookie(ACCESS_COOKIE));
   headers.append("set-cookie", clearAuthCookie(REFRESH_COOKIE));
+  for (const c of clearPqSigCookies()) headers.append("set-cookie", c);
   return new Response(JSON.stringify({ ok: false, error }), { status, headers });
 }
 
@@ -67,8 +72,20 @@ export async function POST(req: Request): Promise<Response> {
     return Response.json({ ok: false, error: "authority unreachable" }, { status: 503 });
   }
 
+  // CONSUMER-VERIFIERS: the refreshed id_token must verify under BOTH halves
+  // (and iss/aud/exp) before any cookie is re-set.
+  const t = (tokens && typeof tokens === "object" ? tokens : {}) as Record<string, unknown>;
+  const cfg = identityConfig();
+  try {
+    if (!cfg) throw new Error("identity verification is not configured");
+    await verifyIdentityToken(t.id_token, t.citrate_pq_sig, cfg);
+  } catch (e) {
+    logIdentityRefusal("refresh", e);
+    return clearedResponse(401, "refreshed identity token refused");
+  }
+
   const now = Math.floor(Date.now() / 1000);
-  const built = buildSessionCookies(tokens as Record<string, unknown>, now, claimNames());
+  const built = buildSessionCookies(t, now, claimNames());
   if (!built) {
     return clearedResponse(401, "no id_token in refresh response");
   }
