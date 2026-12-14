@@ -8,7 +8,13 @@ import {
   parseGenesisAllocations,
   buildChainConstants,
   serializeChainConstants,
+  isTok1bBook,
+  parseTok1bPrecompileTables,
+  parseTok1bAllocations,
+  RETIRED_PREFIX,
 } from "../../../scripts/lib/chainSync.mjs";
+import { PRECOMPILE_DESCRIPTIONS, TOK1B_GENESIS_LABELS } from "../../../scripts/lib/chainLabels.mjs";
+import vendoredBook from "@/generated/addresses.json";
 import generated from "@/generated/chainConstants.json";
 import { GENESIS_ALLOCATIONS } from "./addresses";
 import { PRECOMPILES, describeContract, CITRATE_OVERVIEW } from "./contractCatalog";
@@ -139,6 +145,178 @@ describe("buildChainConstants", () => {
     const a = serializeChainConstants(buildChainConstants(inputs));
     expect(serializeChainConstants(buildChainConstants(inputs))).toBe(a);
     expect(a.endsWith("\n")).toBe(true);
+  });
+});
+
+// A `bookKind: "tok1b"` book: no aaStack, block-0 accounts from tok1b-alloc.json, two more tables.
+const TOK1B_MOD_RS =
+  MOD_RS +
+  `
+pub const PQ_PRECOMPILE_ADDRESSES: [[u8; 20]; 2] = [
+    mldsa65::MLDSA65_VERIFY,    // 0x0123
+    stark_verify::STARK_VERIFY, // 0x0131 (hash-based STARK verify)
+];
+
+pub const TOK1B_RETIRED_PRECOMPILE_ADDRESSES: [[u8; 20]; 3] = [
+    standard::ECADD.0,                         // 0x06
+    KZG_POINT_EVALUATION,                      // 0x0a
+    commd_fold_verify::FOLD_COMMD_VERIFY,      // 0x0130
+];
+`;
+const POOL = "0x00000000000000000000000000000000000000a1";
+const TREASURY = "0x00000000000000000000000000000000000000a2";
+const RESERVE = "0x00000000000000000000000000000000000000a3";
+const HOLDER = "0x000000000000000000000000000000c17a7ee001";
+const TOK1B_BOOK = {
+  chainId: 40204,
+  bookKind: "tok1b",
+  genesisHash: "0x" + "e3".repeat(32),
+  contracts: { NodeGrantPool: POOL, Treasury: TREASURY },
+  accounts: { RESERVE_A: RESERVE, "role:Orchestrator": "0x00000000000000000000000000000000000000a4" },
+  emissionPoolHolder: HOLDER,
+  precompiles: {
+    ModelDeploy: addr("0100"),
+    Mldsa65Verify: addr("0123"),
+    StarkVerify: addr("0131"),
+  },
+};
+const SALT = 10n ** 18n;
+const hex = (n: bigint) => "0x" + n.toString(16);
+const TOK1B_ALLOC = {
+  profile: "tok1b",
+  contracts: { NodeGrantPool: POOL, Treasury: TREASURY },
+  accounts: [
+    { address: POOL, balance: hex(30n * SALT), nonce: 1, code: "0x60" },
+    { address: HOLDER, balance: hex(500n * SALT), nonce: 0 },
+    { address: "0x00000000000000000000000000000000000000a4", balance: "0x0", nonce: 1, code: "0x60" },
+    { address: RESERVE, balance: hex(170n * SALT), nonce: 1, code: "0x60" },
+    { address: TREASURY, balance: hex(190n * SALT), nonce: 1, code: "0x60" },
+  ],
+};
+const TOK1B_DESCRIPTIONS = { ...DESCRIPTIONS, Mldsa65Verify: "ml-dsa", StarkVerify: "stark" };
+const TOK1B_LABELS = { emissionPoolHolder: "Emission pool", Treasury: "Treasury", RESERVE_A: "Reserve A", NodeGrantPool: "Node grant pool" };
+const tok1bInputs = {
+  book: TOK1B_BOOK,
+  precompileRs: TOK1B_MOD_RS,
+  descriptions: TOK1B_DESCRIPTIONS,
+  allocJson: TOK1B_ALLOC,
+  tok1bGenesisLabels: TOK1B_LABELS,
+};
+
+describe("a tok1b book", () => {
+  it("is told apart by bookKind only", () => {
+    expect(isTok1bBook(TOK1B_BOOK)).toBe(true);
+    expect(isTok1bBook(BOOK)).toBe(false);
+    expect(isTok1bBook({ ...TOK1B_BOOK, bookKind: "r1007" })).toBe(false);
+    expect(isTok1bBook(undefined)).toBe(false);
+  });
+
+  it("reads the post-quantum table and the retired table", () => {
+    expect(parseTok1bPrecompileTables(TOK1B_MOD_RS)).toEqual({
+      pq: [
+        { address: addr("0123"), constName: "MLDSA65_VERIFY", table: "pq" },
+        { address: addr("0131"), constName: "STARK_VERIFY", table: "pq" },
+      ],
+      retired: [addr("06"), addr("0a"), addr("0130")],
+    });
+  });
+
+  it("fails when either tok1b table is missing or miscounted", () => {
+    expect(() => parseTok1bPrecompileTables(MOD_RS)).toThrow(/PQ_PRECOMPILE_ADDRESSES/);
+    expect(() => parseTok1bPrecompileTables(TOK1B_MOD_RS.replace("TOK1B_RETIRED_PRECOMPILE_ADDRESSES", "OTHER"))).toThrow(
+      /TOK1B_RETIRED_PRECOMPILE_ADDRESSES/,
+    );
+    expect(() => parseTok1bPrecompileTables(TOK1B_MOD_RS.replace("[[u8; 20]; 3]", "[[u8; 20]; 4]"))).toThrow(/declares 4/);
+  });
+
+  it("lists the funded block-0 accounts by the book's names, largest first, in whole SALT", () => {
+    expect(parseTok1bAllocations(TOK1B_ALLOC, TOK1B_BOOK)).toEqual([
+      { bookName: "emissionPoolHolder", address: HOLDER, genesisSalt: "500" },
+      { bookName: "Treasury", address: TREASURY, genesisSalt: "190" },
+      { bookName: "RESERVE_A", address: RESERVE, genesisSalt: "170" },
+      { bookName: "NodeGrantPool", address: POOL, genesisSalt: "30" },
+    ]);
+  });
+
+  it("refuses an allocation file that is not the one the book was cut from", () => {
+    const other = { ...TOK1B_ALLOC, contracts: { ...TOK1B_ALLOC.contracts, Treasury: addr("dead") } };
+    expect(() => parseTok1bAllocations(other, TOK1B_BOOK)).toThrow(/disagree on Treasury/);
+    expect(() => parseTok1bAllocations({ ...TOK1B_ALLOC, contracts: { Gone: POOL } }, TOK1B_BOOK)).toThrow(/disagree on Gone/);
+    expect(() => parseTok1bAllocations({ ...TOK1B_ALLOC, profile: "testnet_beta" }, TOK1B_BOOK)).toThrow(/not a tok1b allocation file/);
+  });
+
+  it("refuses a funded account the book does not name, a fractional balance, and an empty list", () => {
+    const stranger = { address: addr("beef"), balance: hex(SALT), nonce: 0 };
+    expect(() => parseTok1bAllocations({ ...TOK1B_ALLOC, accounts: [...TOK1B_ALLOC.accounts, stranger] }, TOK1B_BOOK)).toThrow(
+      /has no name in the book/,
+    );
+    const fraction = { address: POOL, balance: hex(SALT + 1n), nonce: 1 };
+    expect(() => parseTok1bAllocations({ ...TOK1B_ALLOC, accounts: [fraction] }, TOK1B_BOOK)).toThrow(/fraction of one SALT/);
+    expect(() => parseTok1bAllocations({ ...TOK1B_ALLOC, accounts: [{ address: POOL, balance: "0x0", nonce: 1 }] }, TOK1B_BOOK)).toThrow(
+      /no funded account/,
+    );
+  });
+
+  it("builds the catalog from the book, all four chain tables and the allocation file", () => {
+    const out = buildChainConstants(tok1bInputs);
+    expect(out.precompiles).toEqual([
+      { address: addr("0100"), name: "ModelDeploy", purpose: "deploy", sources: ["book"] },
+      { address: addr("0107"), name: "TensorCommit", purpose: "commit", sources: ["chain:pure"] },
+      { address: addr("0112"), name: "LoraApply", purpose: "lora apply", sources: ["chain:agent"] },
+      { address: addr("0122"), name: "AgentOps", purpose: "agent ops", sources: ["chain:agent"] },
+      { address: addr("0123"), name: "Mldsa65Verify", purpose: "ml-dsa", sources: ["book", "chain:pq"] },
+      { address: addr("0130"), name: "FoldCommdVerify", purpose: `${RETIRED_PREFIX}fold`, sources: ["chain:pure", "chain:retired"] },
+      { address: addr("0131"), name: "StarkVerify", purpose: "stark", sources: ["book", "chain:pq"] },
+    ]);
+    expect(out.genesisAllocations).toEqual([
+      { address: HOLDER, label: "Emission pool", genesisSalt: "500" },
+      { address: TREASURY, label: "Treasury", genesisSalt: "190" },
+      { address: RESERVE, label: "Reserve A", genesisSalt: "170" },
+      { address: POOL, label: "Node grant pool", genesisSalt: "30" },
+    ]);
+  });
+
+  it("never reads testnet_beta for a tok1b book, and fails closed without the allocation file or a label", () => {
+    // A genesis.rs is ignored: the r1007 accounts cannot leak into a tok1b catalog.
+    const withOldGenesis = buildChainConstants({ ...tok1bInputs, genesisRs: GENESIS_RS, genesisLabels: LABELS });
+    expect(withOldGenesis.genesisAllocations.map((g) => g.label)).not.toContain("Genesis treasury");
+    expect(() => buildChainConstants({ ...tok1bInputs, allocJson: undefined })).toThrow(/tok1b-alloc\.json/);
+    const { NodeGrantPool: _drop, ...fewer } = TOK1B_LABELS;
+    void _drop;
+    expect(() => buildChainConstants({ ...tok1bInputs, tok1bGenesisLabels: fewer })).toThrow(/NodeGrantPool/);
+  });
+
+  it("names its own inputs in the generated header", () => {
+    const text = serializeChainConstants(buildChainConstants(tok1bInputs));
+    expect(text).toContain("tok1b-alloc.json");
+    expect(text).not.toContain("genesis.rs");
+    expect(serializeChainConstants(buildChainConstants({ book: BOOK, precompileRs: MOD_RS, genesisRs: GENESIS_RS, descriptions: DESCRIPTIONS, genesisLabels: LABELS }))).toContain(
+      "genesis.rs",
+    );
+  });
+});
+
+describe("the vendored book and its generated constants agree", () => {
+  it("the generated allocations are this book's accounts, each labelled and none from an earlier network", () => {
+    expect(isTok1bBook(vendoredBook)).toBe(true);
+    const named = new Set(
+      [...Object.values(vendoredBook.contracts), ...Object.values(vendoredBook.accounts), vendoredBook.emissionPoolHolder].map((a) => a.toLowerCase()),
+    );
+    for (const g of generated.genesisAllocations) {
+      expect(named.has(g.address.toLowerCase())).toBe(true);
+      expect(Object.values(TOK1B_GENESIS_LABELS)).toContain(g.label);
+    }
+    // Block-0 SALT adds up to the 1B cap.
+    expect(generated.genesisAllocations.reduce((s, g) => s + BigInt(g.genesisSalt), 0n)).toBe(1_000_000_000n);
+  });
+
+  it("every book precompile is in the catalog with a description, and the retired slots say so", () => {
+    for (const [name, a] of Object.entries(vendoredBook.precompiles)) {
+      expect(PRECOMPILES[a.toLowerCase()]).toEqual({ name, purpose: PRECOMPILE_DESCRIPTIONS[name as keyof typeof PRECOMPILE_DESCRIPTIONS] });
+    }
+    expect(PRECOMPILES[addr("0123")].name).toBe("Mldsa65Verify");
+    expect(PRECOMPILES[addr("0131")].name).toBe("StarkVerify");
+    for (const short of ["0108", "0130"]) expect(PRECOMPILES[addr(short)].purpose.startsWith(RETIRED_PREFIX)).toBe(true);
   });
 });
 

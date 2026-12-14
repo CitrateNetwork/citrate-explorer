@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { describeContract, listContracts, PRECOMPILES, CITRATE_OVERVIEW, CATALOG_NAMES } from "./contractCatalog";
-import { CONTRACT_ADDRESSES, AA_STACK } from "./addresses";
+import { CONTRACT_ADDRESSES, AA_STACK, BOOK_ACCOUNTS, BOOK_GENESIS_HASH, contractOnNetwork, knownLabel } from "./addresses";
+import book from "@/generated/addresses.json";
 
 describe("citrate/contractCatalog", () => {
   it("describes a known system contract with name + category + purpose", () => {
@@ -11,10 +12,25 @@ describe("citrate/contractCatalog", () => {
     expect(d.purpose?.toLowerCase()).toMatch(/inference|route/);
   });
 
-  it("describes the LoRA registry", () => {
-    const d = describeContract(CONTRACT_ADDRESSES.LoRAFactory);
-    expect(d.name).toBe("LoRAFactory");
-    expect(d.purpose?.toLowerCase()).toContain("lora");
+  it("a contract of an earlier network is absent: no address, no description", () => {
+    // r1007 addresses of contracts this network's book does not carry.
+    const r1007 = {
+      LoRAFactory: "0x62e9aabec26288e60db2503f518eacf9cdcc8890",
+      WrappedSALT: "0xaa918302b94a4b0e75e01e019cc6b819b4f7c906",
+    };
+    for (const [name, old] of Object.entries(r1007)) {
+      expect(contractOnNetwork(name)).toBeNull();
+      expect(CATALOG_NAMES).not.toContain(name);
+      expect(describeContract(old)).toMatchObject({ known: false, name: null, purpose: null });
+    }
+    expect(listContracts().map((c) => c.name)).not.toContain("LoRAFactory");
+  });
+
+  it("gives the book's address for a name this network carries, and only an own key", () => {
+    expect(contractOnNetwork("MemberSBTv2")).toBe(book.contracts.MemberSBTv2);
+    expect(contractOnNetwork("NodeGrantPool")).toBe(book.contracts.NodeGrantPool);
+    expect(contractOnNetwork("toString")).toBeNull();
+    expect(contractOnNetwork("")).toBeNull();
   });
 
   it("describes a precompile", () => {
@@ -38,10 +54,17 @@ describe("citrate/contractCatalog", () => {
     expect(listContracts().length).toBeGreaterThan(ai.length);
   });
 
-  it("overview names the core capabilities", () => {
+  it("overview names the core capabilities of this network and says what is not on it", () => {
     expect(CITRATE_OVERVIEW).toMatch(/inference marketplace/i);
-    expect(CITRATE_OVERVIEW).toMatch(/compute-share/i);
-    expect(CITRATE_OVERVIEW).toMatch(/LoRA/);
+    expect(CITRATE_OVERVIEW).toMatch(/WorkMarket/);
+    expect(CITRATE_OVERVIEW).toMatch(/MemberSBTv2/);
+    expect(CITRATE_OVERVIEW).toMatch(/are not on this network/);
+    // Every contract name the overview presents as live is in the book.
+    for (const name of ["ModelRegistry", "InferenceRouter", "WorkMarket", "FederatedRoundLedger", "MemberSBTv2", "EntryPoint", "PQAccountFactory", "Paymaster", "ValidatorRegistryV2", "NodeGrantPool", "SbtGovernor", "GovernanceTimelock", "Treasury"]) {
+      expect(CITRATE_OVERVIEW).toContain(name);
+      expect(contractOnNetwork(name)).not.toBeNull();
+    }
+    expect(CITRATE_OVERVIEW).not.toMatch(/ComputePool|LoRAFactory|CitrateWalletFactory|CitratePaymaster/);
   });
 
   it("has no catalog entry for a name the vendored book does not carry (a re-roll removed it)", () => {
@@ -49,8 +72,8 @@ describe("citrate/contractCatalog", () => {
     expect(CATALOG_NAMES.filter((n) => !book.has(n))).toEqual([]);
   });
 
-  it("describes the r1006 governance contracts", () => {
-    for (const name of ["GovernanceTimelock", "GovernanceMultisig", "GuardianTimelock", "GuardianMultisig", "GuardianCanceller"]) {
+  it("describes this network's governance contracts", () => {
+    for (const name of ["GovernanceTimelock", "SbtGovernor", "GovernedParameters", "GuardianCancellerV2", "EmergencyPause", "PrivilegedSunset", "Treasury"]) {
       const d = describeContract(CONTRACT_ADDRESSES[name]);
       expect(d.name).toBe(name);
       expect(d.category).toBe("Governance / Treasury");
@@ -58,13 +81,33 @@ describe("citrate/contractCatalog", () => {
     }
   });
 
-  it("reads a dotted book key as one name, not a nested path", () => {
-    const addr = CONTRACT_ADDRESSES["Quorum.AnchorRegistry"];
+  it("describes the membership, grant and account contracts of this network", () => {
+    expect(describeContract(CONTRACT_ADDRESSES.MemberSBTv2).purpose).toMatch(/membership token/i);
+    const pool = describeContract(CONTRACT_ADDRESSES.NodeGrantPool);
+    expect(pool.category).toBe("Staking / Economic security");
+    expect(pool.purpose).toMatch(/never a spendable balance/);
+    expect(listContracts("Account abstraction (ERC-4337)").map((c) => c.name)).toEqual(
+      expect.arrayContaining(["EntryPoint", "PQAccount", "PQAccountFactory", "Paymaster"]),
+    );
+  });
+
+  it("every contract in the book has a catalog entry (a new one cannot ship undescribed)", () => {
+    expect(Object.keys(CONTRACT_ADDRESSES).filter((n) => !CATALOG_NAMES.includes(n))).toEqual([]);
+  });
+
+  it("reads a book key with a colon as one name, and labels a block-0 role account", () => {
+    const addr = BOOK_ACCOUNTS["role:Orchestrator"];
     expect(addr).toMatch(/^0x[0-9a-f]{40}$/);
-    const d = describeContract(addr);
-    expect(d.name).toBe("Quorum.AnchorRegistry");
-    expect(d.category).toBe("Tokenization / Data");
-    expect(listContracts("Tokenization / Data").map((c) => c.name)).toContain("Quorum.AnchorRegistry");
+    expect(knownLabel(addr)).toBe("role:Orchestrator");
+    expect(describeContract(addr)).toMatchObject({ known: true, name: "role:Orchestrator", category: "System", purpose: null });
+  });
+
+  it("the vendored book has no separate AA section on this network, and names its block 0", () => {
+    expect(AA_STACK).toEqual({});
+    expect(BOOK_GENESIS_HASH).toBe(book.genesisHash);
+    expect(BOOK_GENESIS_HASH).toMatch(/^0x[0-9a-f]{64}$/);
+    // The AA contracts are entries of `contracts`.
+    expect(contractOnNetwork("EntryPoint")).toBe(book.contracts.EntryPoint);
   });
 
   it("matches book addresses case-insensitively (r1006 books are lowercase)", () => {

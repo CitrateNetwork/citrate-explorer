@@ -6,6 +6,27 @@ Agentile sprint record under `.agentile/sprints/`.
 
 ## [Unreleased]
 
+### Changed: address book synced to the live 40204 network (2026-12-11 genesis)
+- `src/generated/addresses.json` is identical to citrate-chain `contracts/addresses/40204.json`
+  (`bookKind` tok1b, block 0 `0xe369690404ecbcaeeeca7e9706ee0398e25c8d35e49c9752ff3fa94fdcdff82e`).
+  The earlier book described a network that is retired.
+- `pnpm sync-addresses` reads a `bookKind: "tok1b"` book: it has no `aaStack` section, and the
+  genesis allocations come from citrate-chain `core/economics/assets/tok1b/tok1b-alloc.json`
+  (every funded block-0 account, named by the book) instead of `GenesisConfig::testnet_beta`.
+  The precompile catalog also reads `PQ_PRECOMPILE_ADDRESSES` (ML-DSA-65 verify 0x0123, STARK
+  verify 0x0131) and marks the slots of `TOK1B_RETIRED_PRECOMPILE_ADDRESSES` (0x0108, 0x0130) as
+  retired. A book with no `bookKind` is read as before.
+- A contract an earlier network had and this one does not (the compute pool family, the LoRA
+  registry, the education stack, WrappedSALT, the CitrateWallet account stack, and others) has
+  no catalog entry, no label and no address here: `contractOnNetwork(name)` returns null and
+  the agent is told to say "not on this network". The catalog describes the 36 contracts of
+  this network's block 0; a test refuses a book contract with no description and a catalog
+  entry the book does not carry.
+- The block-0 role and reserve accounts the book names are labelled in forensic reads.
+- CI `address-drift.yml` also checks out `tok1b-alloc.json`.
+- Deploy note: the index of the retired network does not apply to this one. The indexer's
+  genesis guard refuses to write until the reset in DEPLOY.md section 4a is run by the owner.
+
 ### Changed: AgentSBT pages for member-minted agents (2026-10-05 reroll)
 - Members mint their own AgentSBT from their wallet (gated on the membership SBT) under the
   member organization. The agent page and `/api/agents/[tokenId]` now report `mintSender`, the

@@ -54,6 +54,7 @@ jobs:
             packages/chain-config/
             core/execution/src/precompiles/mod.rs
             core/economics/src/genesis.rs
+            core/economics/assets/tok1b/tok1b-alloc.json
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '20'

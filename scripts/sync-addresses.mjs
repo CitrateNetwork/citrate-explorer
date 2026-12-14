@@ -6,7 +6,11 @@
  *   src/generated/chainConstants.json  precompile catalog + genesis SALT allocations, built from
  *                                      the book's `precompiles`, core/execution/src/precompiles/mod.rs
  *                                      (PURE_PRECOMPILE_ADDRESSES, AGENT_FORK_PRECOMPILE_ADDRESSES)
- *                                      and core/economics/src/genesis.rs (testnet_beta)
+ *                                      and core/economics/src/genesis.rs (testnet_beta). For a
+ *                                      `bookKind: "tok1b"` book: also PQ_PRECOMPILE_ADDRESSES and
+ *                                      TOK1B_RETIRED_PRECOMPILE_ADDRESSES, and the block-0 accounts
+ *                                      of core/economics/assets/tok1b/tok1b-alloc.json instead of
+ *                                      testnet_beta
  *
  * Usage:
  *   pnpm sync-addresses [--chain <citrate-chain dir>] [--only book|constants] [--check]
@@ -22,8 +26,8 @@
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildChainConstants, serializeChainConstants } from "./lib/chainSync.mjs";
-import { PRECOMPILE_DESCRIPTIONS, GENESIS_LABELS } from "./lib/chainLabels.mjs";
+import { buildChainConstants, serializeChainConstants, isTok1bBook } from "./lib/chainSync.mjs";
+import { PRECOMPILE_DESCRIPTIONS, GENESIS_LABELS, TOK1B_GENESIS_LABELS } from "./lib/chainLabels.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
@@ -43,6 +47,7 @@ const INPUTS = {
   book: resolve(CHAIN, "contracts", "addresses", "40204.json"),
   precompiles: resolve(CHAIN, "core", "execution", "src", "precompiles", "mod.rs"),
   genesis: resolve(CHAIN, "core", "economics", "src", "genesis.rs"),
+  tok1bAlloc: resolve(CHAIN, "core", "economics", "assets", "tok1b", "tok1b-alloc.json"),
 };
 const OUTPUTS = {
   book: resolve(REPO_ROOT, "src", "generated", "addresses.json"),
@@ -61,16 +66,23 @@ const read = (p) => {
 const canonical = JSON.parse(read(INPUTS.book));
 
 // Minimum-shape gate: a malformed book must NOT pollute the vendored copy.
-for (const k of ["chainId", "contracts", "aaStack"]) {
+// A `bookKind: "tok1b"` book has no `aaStack` section (its account contracts are in `contracts`)
+// and names its block-0 accounts; a book with no `bookKind` (r1005 to r1007) must carry `aaStack`.
+const TOK1B = isTok1bBook(canonical);
+for (const k of TOK1B ? ["chainId", "contracts", "genesisHash", "accounts"] : ["chainId", "contracts", "aaStack"]) {
   if (!(k in canonical)) fail(`canonical is missing required key: ${k}`);
 }
 if (canonical.chainId !== 40204) fail(`canonical chainId is ${canonical.chainId}, expected 40204`);
+if (canonical.placeholder === true) fail("canonical is a placeholder book, not a network's book");
+if (TOK1B && !/^0x[0-9a-f]{64}$/.test(canonical.genesisHash)) fail(`canonical genesisHash is not a 32-byte hex: ${canonical.genesisHash}`);
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 for (const [name, addr] of [
   ...Object.entries(canonical.contracts ?? {}),
   ...Object.entries(canonical.aaStack ?? {}),
   ...Object.entries(canonical.genesis ?? {}),
   ...Object.entries(canonical.precompiles ?? {}),
+  ...Object.entries(canonical.accounts ?? {}),
+  ...Object.entries(canonical.governance ?? {}),
 ]) {
   if (typeof addr !== "string" || !ADDRESS_RE.test(addr)) fail(`address for ${name} is not a 20-byte hex: ${addr}`);
 }
@@ -83,9 +95,10 @@ if (ONLY !== "book") {
       buildChainConstants({
         book: canonical,
         precompileRs: read(INPUTS.precompiles),
-        genesisRs: read(INPUTS.genesis),
+        ...(TOK1B ? { allocJson: JSON.parse(read(INPUTS.tok1bAlloc)) } : { genesisRs: read(INPUTS.genesis) }),
         descriptions: PRECOMPILE_DESCRIPTIONS,
         genesisLabels: GENESIS_LABELS,
+        tok1bGenesisLabels: TOK1B_GENESIS_LABELS,
       }),
     );
   } catch (err) {

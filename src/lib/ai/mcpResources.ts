@@ -8,7 +8,7 @@
  * unit-tested; the route just serves them.
  */
 import { CITRATE_OVERVIEW, listContracts, PRECOMPILES } from "@/lib/citrate/contractCatalog";
-import { CONTRACT_ADDRESSES, AA_STACK, GENESIS_ALLOCATIONS } from "@/lib/citrate/addresses";
+import { CONTRACT_ADDRESSES, AA_STACK, BOOK_ACCOUNTS, BOOK_GENESIS_HASH, GENESIS_ALLOCATIONS } from "@/lib/citrate/addresses";
 
 export interface McpResource {
   uri: string;
@@ -35,8 +35,10 @@ const addressBook = (): string =>
   JSON.stringify(
     {
       chainId: 40204,
+      genesisHash: BOOK_GENESIS_HASH,
       contracts: CONTRACT_ADDRESSES,
       accountAbstraction: AA_STACK,
+      accounts: BOOK_ACCOUNTS,
       precompiles: Object.fromEntries(Object.entries(PRECOMPILES).map(([a, p]) => [p.name, a])),
       genesisAllocations: GENESIS_ALLOCATIONS,
     },
