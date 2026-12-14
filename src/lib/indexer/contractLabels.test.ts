@@ -19,18 +19,13 @@ describe("vendored 40204 address book → labels", () => {
   const labels = bookLabels();
 
   it("labels every deployed-contract section, one name per address", () => {
-    // Distinct addresses across the labelled sections (the top-level
-    // CitrateMemberSBT / MembershipStakeVault keys repeat `contracts` entries).
+    // Distinct addresses across the labelled sections. This network's book has no `aaStack`
+    // section and no top-level single-contract keys; `governance.GOVERNANCE` repeats a
+    // `contracts` entry and `governance.GUARDIAN` names a block-0 role account.
     const expected = new Set(
-      [
-        ...Object.values(book.contracts),
-        ...Object.values(book.aaStack),
-        ...Object.values(book.genesis),
-        book.governance.GOVERNANCE,
-        book.governance.GUARDIAN,
-        book.CitrateMemberSBT,
-        book.MembershipStakeVault,
-      ].map((a) => a.toLowerCase()),
+      [...Object.values(book.contracts), ...Object.values(book.genesis), book.governance.GOVERNANCE, book.governance.GUARDIAN].map((a) =>
+        a.toLowerCase(),
+      ),
     ).size;
     expect(labels).toHaveLength(expected);
     expect(new Set(labels.map((l) => l.address)).size).toBe(labels.length);
@@ -38,17 +33,28 @@ describe("vendored 40204 address book → labels", () => {
     expect(bookNameFor(book.contracts.ModelRegistry)).toBe("ModelRegistry");
     // A governance role is an alias of a contract the book already names.
     expect(bookNameFor(book.governance.GOVERNANCE.toUpperCase().replace("0X", "0x"))).toBe("GovernanceTimelock");
-    expect(bookNameFor(book.governance.GUARDIAN)).toBe("GuardianTimelock");
-    expect(bookNameFor(book.CitrateMemberSBT)).toBe("CitrateMemberSBT");
+    expect(bookNameFor(book.governance.GUARDIAN)).toBe("GUARDIAN");
+    expect(bookNameFor(book.contracts.MemberSBTv2)).toBe("MemberSBTv2");
   });
 
-  it("does not label precompiles or the deployer EOA", () => {
+  it("does not label precompiles, the deployer or the emission pool holder", () => {
     for (const addr of Object.values(book.precompiles)) expect(bookNameFor(addr)).toBeNull();
     expect(bookNameFor(book.deployer)).toBeNull();
+    expect(bookNameFor(book.emissionPoolHolder)).toBeNull();
   });
 
-  it("does not label the operator accounts (EOAs)", () => {
-    for (const addr of Object.values(book.accounts)) expect(bookNameFor(addr)).toBeNull();
+  it("does not label the block-0 accounts, except the one the governance section names", () => {
+    const guardian = book.governance.GUARDIAN.toLowerCase();
+    for (const addr of Object.values(book.accounts)) {
+      expect(bookNameFor(addr)).toBe(addr.toLowerCase() === guardian ? "GUARDIAN" : null);
+    }
+  });
+
+  it("labels nothing with a name this network's book does not carry", () => {
+    const names = new Set(labels.map((l) => l.name));
+    for (const gone of ["CitrateMemberSBT", "MembershipStakeVault", "CitrateWalletFactory", "CitratePaymaster", "WrappedSALT", "GuardianTimelock"]) {
+      expect(names.has(gone)).toBe(false);
+    }
   });
 });
 
@@ -60,6 +66,36 @@ describe("deriveBookLabels", () => {
   it("a later section's name for the same address is an alias: the earliest section labels it", () => {
     const out = deriveBookLabels({ contracts: { Timelock: A }, governance: { GOVERNANCE: A } });
     expect(out).toEqual([{ address: A.toLowerCase(), name: "Timelock", section: "contracts" }]);
+  });
+  it("labels an r1007-shaped book: aaStack, governance aliases and the top-level single-contract keys", () => {
+    const B = "0x00000000000000000000000000000000000000bb";
+    const C = "0x00000000000000000000000000000000000000cc";
+    const D = "0x00000000000000000000000000000000000000dd";
+    const out = deriveBookLabels({
+      contracts: { GovernanceTimelock: A, CitrateMemberSBT: B },
+      aaStack: { EntryPoint: C },
+      governance: { GOVERNANCE: A, GUARDIAN: D },
+      CitrateMemberSBT: B,
+      MembershipStakeVault: "0x00000000000000000000000000000000000000ee",
+      deployer: "0x00000000000000000000000000000000000000ff",
+      accounts: { Bundler: "0x0000000000000000000000000000000000000011" },
+    });
+    expect(out.map((l) => [l.name, l.section])).toEqual([
+      ["GovernanceTimelock", "contracts"],
+      ["CitrateMemberSBT", "contracts"],
+      ["EntryPoint", "aaStack"],
+      ["GUARDIAN", "governance"],
+      ["MembershipStakeVault", "top-level"],
+    ]);
+  });
+  it("a tok1b-shaped book: no aaStack section, and the emission pool holder is not a contract", () => {
+    const out = deriveBookLabels({
+      bookKind: "tok1b",
+      contracts: { EntryPoint: A },
+      emissionPoolHolder: "0x000000000000000000000000000000c17a7ee001",
+      accounts: { "role:Orchestrator": "0x0000000000000000000000000000000000000011" },
+    });
+    expect(out).toEqual([{ address: A.toLowerCase(), name: "EntryPoint", section: "contracts" }]);
   });
   it("tolerates the same name repeated across sections and skips non-addresses", () => {
     const out = deriveBookLabels({ contracts: { X: A, Bad: "nope" }, aaStack: { X: A }, comment: "hi", accounts: { Bundler: A } });

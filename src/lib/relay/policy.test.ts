@@ -18,7 +18,9 @@ import { CONTRACT_ADDRESSES, AA_STACK } from "@/lib/citrate/addresses";
 // fails closed.
 
 const KNOWN_CONTRACT = Object.values(CONTRACT_ADDRESSES)[0] as string;
-const KNOWN_AA = AA_STACK.EntryPoint as string;
+// The EntryPoint: an `aaStack` entry on a book that has that section, a `contracts` entry on
+// a book that does not (this network).
+const KNOWN_AA = (AA_STACK.EntryPoint ?? CONTRACT_ADDRESSES.EntryPoint) as string;
 // An arbitrary EOA the attacker controls (the drain-target in the finding).
 const ATTACKER_EOA = "0x" + "a".repeat(40);
 
