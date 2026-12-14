@@ -206,6 +206,15 @@ export const RETIRED_PREFIX = "Retired on this network (every call fails). Befor
  * Merge the book's precompiles with the chain tables (by address; a book name wins, else the
  * chain constant in PascalCase), attach descriptions and genesis labels, and fail closed on any
  * precompile without a description or genesis account without a label.
+ *
+ * @param {object} input
+ * @param {any} input.book
+ * @param {string} input.precompileRs
+ * @param {string} [input.genesisRs] genesis.rs, read only for a book with no `bookKind`
+ * @param {Record<string, string>} input.descriptions
+ * @param {Record<string, string>} [input.genesisLabels] labels for the testnet_beta accounts
+ * @param {any} [input.allocJson] parsed tok1b-alloc.json, required for a `bookKind: "tok1b"` book
+ * @param {Record<string, string>} [input.tok1bGenesisLabels] labels by book name for a tok1b book
  */
 export function buildChainConstants({
   book,
@@ -213,7 +222,7 @@ export function buildChainConstants({
   genesisRs = "",
   descriptions,
   genesisLabels = {},
-  allocJson = undefined,
+  allocJson,
   tok1bGenesisLabels = {},
 }) {
   if (book?.chainId !== 40204) throw new Error(`book chainId is ${book?.chainId}, expected 40204`);
