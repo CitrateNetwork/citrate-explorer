@@ -14,7 +14,8 @@
  * `approvalBlockers` passes (Citrate chain 40204, a kit preparation
  * (`executable: false`), a connected wallet, a simulation run from THAT wallet
  * and still fresh, every high risk acknowledged, the typed confirmation for an
- * elevated write, gasless eligibility when gasless is chosen), and then calls
+ * elevated write, gasless eligibility when gasless is chosen, and the book's
+ * network write rule in src/lib/citrate/networkWriteRule.ts), and then calls
  * kit `approveWrite`, which also requires a real user gesture. `execute` calls
  * kit `executeWrite`, which sends only with that approval, for exactly this
  * preparation, once, within 120 s, on the approved path.
@@ -34,6 +35,7 @@ import {
   type WritePath,
 } from "@/lib/contract/kit";
 import { CITRATE_WRITE_CHAIN_ID, type Address, type Hex } from "@/lib/contracts/types";
+import { BOOK_WRITE_RULE, walletWriteRefusal, type NetworkWriteRule } from "@/lib/citrate/networkWriteRule";
 
 export type ApprovalPhase = "review" | "approved" | "submitted" | "executed" | "failed" | "rejected";
 export type ExecutionPath = WritePath;
@@ -92,7 +94,7 @@ export function sameAddress(a: string | null | undefined, b: string | null | und
 }
 
 /** Every reason the Approve button is disabled right now. Empty = approvable. */
-export function approvalBlockers(s: ApprovalState, connected: Address | null, now: number = Date.now()): string[] {
+export function approvalBlockers(s: ApprovalState, connected: Address | null, now: number = Date.now(), rule: NetworkWriteRule = BOOK_WRITE_RULE): string[] {
   const p = s.prepared;
   const out: string[] = [];
   if (s.phase !== "review") out.push(`this request is already ${s.phase}`);
@@ -105,7 +107,15 @@ export function approvalBlockers(s: ApprovalState, connected: Address | null, no
   if (missing.length) out.push(`acknowledge ${missing.length === 1 ? "the high risk" : `all ${missing.length} high risks`}`);
   if (p.elevated && s.typed.trim() !== (p.confirmPhrase ?? "")) out.push(`type "${p.confirmPhrase}" to confirm this flagged call`);
   if (s.path === "gasless" && !p.gasless.eligible) out.push(`the gasless relay cannot sponsor this call: ${p.gasless.reason}`);
+  const refusal = networkRefusal(s, rule);
+  if (refusal) out.push(refusal);
   return out;
+}
+
+/** The book's network write rule applied to this proposal and path (null when it has nothing against it). */
+function networkRefusal(s: ApprovalState, rule: NetworkWriteRule): string | null {
+  const p = s.prepared;
+  return walletWriteRefusal(rule, { path: s.path, to: p.to, value: p.value, senderHasCode: p.sender?.hasCode ?? null });
 }
 
 export function setTyped(s: ApprovalState, typed: string): ApprovalState {
@@ -123,8 +133,8 @@ export function setAcknowledged(s: ApprovalState, code: RiskCode, on: boolean): 
 }
 
 /** The user clicked Approve. Throws when anything blocks it. Must run inside the click handler (kit approveWrite checks the gesture). */
-export function approve(s: ApprovalState, connected: Address | null, env?: ApprovalEnv, now?: number): ApprovalState {
-  const blockers = approvalBlockers(s, connected, now);
+export function approve(s: ApprovalState, connected: Address | null, env?: ApprovalEnv, now?: number, rule: NetworkWriteRule = BOOK_WRITE_RULE): ApprovalState {
+  const blockers = approvalBlockers(s, connected, now, rule);
   if (blockers.length) throw new Error(`cannot approve: ${blockers.join("; ")}`);
   const approval = approveWrite(s.prepared, { path: s.path, acknowledged: s.acknowledged, confirmation: s.typed }, env);
   return { ...s, phase: "approved", approval, approvedId: s.prepared.id };
@@ -168,12 +178,15 @@ export function executorFor(path: ExecutionPath, signer: Signer): WriteExecutor 
  * Send the approved call. The ONLY function that reaches the signer, through kit
  * executeWrite, and only for the exact PreparedWrite the user approved.
  */
-export async function execute(s: ApprovalState, signer: Signer, opts: { now?: () => number } = {}): Promise<ApprovalState> {
+export async function execute(s: ApprovalState, signer: Signer, opts: { now?: () => number; rule?: NetworkWriteRule } = {}): Promise<ApprovalState> {
   if (s.phase !== "approved" || !s.approval || s.approvedId === null || s.approvedId !== s.prepared.id) {
     throw new Error("refusing to sign: this call has not been approved");
   }
+  // Checked again here, so an approval made under another rule never reaches the signer.
+  const refusal = networkRefusal(s, opts.rule ?? BOOK_WRITE_RULE);
+  if (refusal) return { ...s, phase: "failed", error: `refusing to sign: ${refusal}` };
   try {
-    const hash = await executeWrite(s.prepared, s.approval, executorFor(s.path, signer), opts);
+    const hash = await executeWrite(s.prepared, s.approval, executorFor(s.path, signer), { now: opts.now });
     return { ...s, phase: "submitted", txHash: hash, error: null };
   } catch (e) {
     return { ...s, phase: "failed", error: e instanceof Error ? e.message : String(e) };
