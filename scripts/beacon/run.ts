@@ -6,15 +6,18 @@
  * realistic, easy-to-debug traffic (a tx + decoded events + an optional native
  * SALT tip back to this keeper). Deploy alongside the indexer (always-on host).
  *
+ * Not on this network: on a `bookKind: "tok1b"` vendored book the script stops
+ * first with a named reason (src/lib/citrate/keeperGuard.ts) and sends nothing.
+ *
  * Env:
- *   KEEPER_PRIVATE_KEY   0x… the funded keeper EOA (the only allowed caller)
+ *   KEEPER_PRIVATE_KEY   0x… the keeper key (the only allowed caller)
  *   PULSE_ADDRESS        0x… the deployed CitratePulse contract
  *   NEXT_PUBLIC_CITRATE_RPC_URL  (default https://rpc.citrate.ai)
  *   BEACON_MIN_INTERVAL_MS  floor between pulses (default 0 — one per block)
  *
  * Safe by construction: read-only to the chain except the single keeper-only
- * `pulse()` call; never overlaps in-flight txs; backs off on errors (e.g. a
- * funding dip) instead of hot-looping.
+ * `pulse()` call; never overlaps in-flight txs; backs off on errors instead
+ * of hot-looping.
  */
 import {
   createWalletClient,
@@ -24,6 +27,7 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { citrate } from "@/lib/citrate/chain";
+import { beaconKeeperRefusal } from "@/lib/citrate/keeperGuard";
 
 const RPC = process.env.NEXT_PUBLIC_CITRATE_RPC_URL ?? "https://rpc.citrate.ai";
 const PULSE_ADDRESS = process.env.PULSE_ADDRESS as `0x${string}` | undefined;
@@ -38,6 +42,11 @@ const PULSE_ABI = [
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 async function main() {
+  const refusal = beaconKeeperRefusal();
+  if (refusal) {
+    console.error(`[beacon] refused: ${refusal}. No key was used and nothing was sent.`);
+    process.exit(1);
+  }
   if (!KEY) throw new Error("KEEPER_PRIVATE_KEY is required");
   if (!PULSE_ADDRESS) throw new Error("PULSE_ADDRESS is required");
 
