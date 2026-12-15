@@ -31,7 +31,6 @@ import { beaconKeeperRefusal } from "@/lib/citrate/keeperGuard";
 
 const RPC = process.env.NEXT_PUBLIC_CITRATE_RPC_URL ?? "https://rpc.citrate.ai";
 const PULSE_ADDRESS = process.env.PULSE_ADDRESS as `0x${string}` | undefined;
-const KEY = process.env.KEEPER_PRIVATE_KEY as Hex | undefined;
 const MIN_INTERVAL_MS = Number(process.env.BEACON_MIN_INTERVAL_MS ?? 0);
 
 const PULSE_ABI = [
@@ -47,6 +46,8 @@ async function main() {
     console.error(`[beacon] refused: ${refusal}. No key was used and nothing was sent.`);
     process.exit(1);
   }
+  // Read here, after the guard: on a refusal the key is never read from the environment.
+  const KEY = process.env.KEEPER_PRIVATE_KEY as Hex | undefined;
   if (!KEY) throw new Error("KEEPER_PRIVATE_KEY is required");
   if (!PULSE_ADDRESS) throw new Error("PULSE_ADDRESS is required");
 
