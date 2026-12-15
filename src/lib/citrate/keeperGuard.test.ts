@@ -60,6 +60,14 @@ describe("scripts/beacon/run.ts", () => {
     }
   });
 
+  it("reads the keeper key from the environment only inside main(), after the guard", () => {
+    const main = src.indexOf("async function main()");
+    const env = src.indexOf("process.env.KEEPER_PRIVATE_KEY");
+    expect(env).toBeGreaterThan(main);
+    expect(src.lastIndexOf("process.env.KEEPER_PRIVATE_KEY")).toBe(env);
+    expect(env).toBeGreaterThan(src.indexOf("beaconKeeperRefusal()", main));
+  });
+
   it("exits non-zero with the reason and sends nothing on refusal", () => {
     const g = src.indexOf("beaconKeeperRefusal()");
     const window = src.slice(g, g + 400);
