@@ -7,8 +7,8 @@ vi.mock("@/lib/auth/session", () => ({ requireOwner: vi.fn(async () => "policy-t
 import { CONTRACT_ADDRESSES } from "@/lib/citrate/addresses";
 
 // CIT-EXP-01 (RM-Q, 2026-09-06): the gasless relay must refuse to sponsor
-// native value and must refuse arbitrary `to` targets, BEFORE any chain
-// interaction and regardless of whether the forwarder is provisioned. These
+// native value and must refuse arbitrary `to` targets, before the network
+// refusal that every accepted request now receives. These
 // asserts are the HTTP-layer twin of policy.test.ts.
 
 const KNOWN_CONTRACT = Object.values(CONTRACT_ADDRESSES)[0] as string;
@@ -50,10 +50,10 @@ describe("/api/relay sponsorship policy (CIT-EXP-01)", () => {
     expect(body.error).toMatch(/allowlisted federation contract/);
   });
 
-  it("passes the policy gate for value=0 to an allowlisted contract (503 only because unprovisioned, not 400)", async () => {
+  it("passes the policy gate for value=0 to an allowlisted contract (501 network refusal, not 400)", async () => {
     const res = await POST(relayReq({ to: KNOWN_CONTRACT, value: "0", ...base }));
-    // The forwarder is not provisioned in tests, so a policy-accepted request
-    // stops at the 503 provisioning gate — proving the policy did NOT reject it.
-    expect(res.status).toBe(503);
+    // A policy-accepted request reaches the network refusal (the relay is not
+    // available on this network), which proves the policy did NOT reject it.
+    expect(res.status).toBe(501);
   });
 });

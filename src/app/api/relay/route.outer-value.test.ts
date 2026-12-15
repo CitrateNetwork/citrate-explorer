@@ -1,12 +1,12 @@
 /**
- * The relayer's outer `execute` transaction always carries zero native value.
+ * The relay never attaches native value to a transaction, because it sends no
+ * transaction at all.
  *
- * The sponsorship policy (src/lib/relay/policy.ts) already refuses nonzero
- * request values, and the forwarder now requires `msg.value == req.value`.
- * This suite pins the third layer independently: even if the policy gate were
- * loosened, the route itself never attaches value to the relayer's
- * transaction. The policy and the chain clients are replaced with recorders so
- * the submission arguments can be inspected; no network is touched.
+ * The sponsorship policy (src/lib/relay/policy.ts) refuses nonzero request
+ * values. This suite pins the route independently of it: with the policy
+ * loosened and the chain clients replaced by recorders, a request that
+ * carries value, one that carries a small value and one that carries none all
+ * end in the network refusal with nothing submitted. No network is touched.
  */
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 
@@ -62,27 +62,25 @@ afterEach(() => {
 });
 
 describe("/api/relay outer transaction value", () => {
-  it("submits execute with literal zero value even when the request carries value", async () => {
+  it("submits nothing when the request carries value, even with the policy loosened", async () => {
     const { POST } = await import("./route");
     const res = await POST(relayReq("5000000000000000000"));
-    expect(res.status).toBe(200);
-    expect(sent).toHaveLength(1);
-    expect(sent[0].functionName).toBe("execute");
-    expect(sent[0].value).toBe(0n);
+    expect(res.status).toBe(501);
+    expect(sent).toHaveLength(0);
   });
 
-  it("forwards the signed request tuple unchanged (the value stays in the signed struct)", async () => {
+  it("submits nothing for a small-value request (no value can leave through this route)", async () => {
     const { POST } = await import("./route");
-    await POST(relayReq("7"));
-    const tuple = (sent[0].args as [{ value: bigint }, string])[0];
-    expect(tuple.value).toBe(7n);
-    expect(sent[0].value).toBe(0n);
+    const res = await POST(relayReq("7"));
+    expect(res.status).toBe(501);
+    expect(((await res.json()) as { sponsored: boolean }).sponsored).toBe(false);
+    expect(sent).toHaveLength(0);
   });
 
-  it("submits zero value for an ordinary zero-value request", async () => {
+  it("submits nothing for an ordinary zero-value request", async () => {
     const { POST } = await import("./route");
     const res = await POST(relayReq("0"));
-    expect(res.status).toBe(200);
-    expect(sent[0].value).toBe(0n);
+    expect(res.status).toBe(501);
+    expect(sent).toHaveLength(0);
   });
 });
