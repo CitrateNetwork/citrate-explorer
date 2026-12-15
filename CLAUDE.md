@@ -68,8 +68,8 @@ ratchet is a BLOCKER. See `.agentile/coverage/GATES.md`.
 - **GHOSTDAG BlockDAG** — multiple tips at once; **blue_score ≠ height**; finality
   is by **depth** (`current_blue_score − block.blue_score ≥ 100`), not
   "confirmations". Each block has 1 selected parent + 0–10 merge parents.
-- **No native paymaster** → gasless writes go through the app-layer EIP-2771
-  `CitrateForwarder` relayer (`/api/relay`).
+- **The gasless relay is not on this network** (hardening):
+  `/api/relay` holds no signer and answers `501 relay_unavailable_on_network`.
 - EVM-compatible **LVM**, Solidity ≤0.8.26. Verify any address with `eth_getCode`
   before treating it as a contract.
 - Inference is **env-driven** (OpenAI-compatible gateway or local); build for the
