@@ -110,6 +110,22 @@ describe("kit.readCall", () => {
 });
 
 describe("kit.prepareWrite", () => {
+  it("records whether the sender holds code, read in the same preparation (null when there is no sender or the read fails)", async () => {
+    const calls = [{ to: C, data: "0xf2c298be", result: "0x" as const }];
+    const base = { address: C, abi, abiSource: "verified" as const, fn: "register", args: ["harbor"] };
+    const withCode = await prepareWrite({ ...base, reader: memoryReader({ calls, code: { [USER.toLowerCase()]: "0x6080" } }), from: USER });
+    expect(withCode.sender).toEqual({ hasCode: true });
+    const noCode = await prepareWrite({ ...base, reader: memoryReader({ calls }), from: USER });
+    expect(noCode.sender).toEqual({ hasCode: false });
+    const noSender = await prepareWrite({ ...base, reader: memoryReader({ calls }) });
+    expect(noSender.sender).toEqual({ hasCode: null });
+    const broken = memoryReader({ calls });
+    broken.getCode = async () => {
+      throw new Error("rpc unavailable");
+    };
+    expect((await prepareWrite({ ...base, reader: broken, from: USER })).sender).toEqual({ hasCode: null });
+  });
+
   it("builds calldata, value, simulation, gas and payable risk for a payable call", async () => {
     const reader = memoryReader({ calls: [{ to: C, data: "0xf2c298be", result: "0x" }], gas: 61_000n });
     const p = await prepareWrite({ reader, address: C, abi, abiSource: "verified", fn: "register", args: ["harbor"], value: 10n, from: USER });

@@ -48,6 +48,9 @@ const BOOK = canonicalAddresses as {
   genesisHash?: string;
 };
 
+/** The vendored book's kind (for example "tok1b"), or null for a book that does not name one. */
+export const BOOK_KIND: string | null = typeof BOOK.bookKind === "string" ? BOOK.bookKind : null;
+
 /** The block-0 hash of the network the vendored book describes (lowercase), or null. */
 export const BOOK_GENESIS_HASH: string | null = typeof BOOK.genesisHash === "string" ? BOOK.genesisHash.toLowerCase() : null;
 
