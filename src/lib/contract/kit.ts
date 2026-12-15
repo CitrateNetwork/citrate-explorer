@@ -298,7 +298,7 @@ async function gaslessEligibility(
   from: Address | null,
   forwarder: Address | null | undefined,
 ): Promise<{ eligible: boolean; reason: string }> {
-  if (!forwarder) return { eligible: false, reason: "The gasless forwarder is not deployed on this network yet." };
+  if (!forwarder) return { eligible: false, reason: "The gasless forwarder is not on this network." };
   if (!from) return { eligible: false, reason: "Connect a wallet to sign a gasless request." };
   if (value !== 0n) return { eligible: false, reason: "The gasless relay does not sponsor calls that send SALT (the value must be 0)." };
   if (!isSponsorableTarget(to)) return { eligible: false, reason: "The gasless relay only sponsors calls to Citrate federation contracts." };

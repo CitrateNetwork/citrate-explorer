@@ -39,7 +39,7 @@ export function useSponsoredWrite() {
       setTxHash(null);
       if (!forwarder) {
         setStatus("error");
-        setError("The gasless forwarder is not deployed on this network yet.");
+        setError("The gasless forwarder is not on this network.");
         return null;
       }
       if (!address) {
