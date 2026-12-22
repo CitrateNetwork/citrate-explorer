@@ -6,7 +6,7 @@
  * Inputs (all from one citrate-chain checkout):
  *   - contracts/addresses/40204.json            the address book (its `precompiles` section)
  *   - core/execution/src/precompiles/mod.rs     PURE_PRECOMPILE_ADDRESSES + AGENT_FORK_PRECOMPILE_ADDRESSES
- *   - core/economics/src/genesis.rs             GenesisConfig::testnet_beta (the 40204 genesis accounts)
+ *   - core/economics/assets/tok1b/tok1b-alloc.json   the block-0 SALT allocation of the live chain
  */
 
 const PRECOMPILE_TABLES = [
@@ -58,50 +58,85 @@ export function parsePrecompileTables(rs) {
   return out;
 }
 
-function bodyOfFn(rs, name) {
-  const start = rs.search(new RegExp(`fn ${name}\\s*\\(`));
-  if (start < 0) return null;
-  const open = rs.indexOf("{", start);
-  let depth = 0;
-  for (let i = open; i < rs.length; i++) {
-    if (rs[i] === "{") depth++;
-    else if (rs[i] === "}" && --depth === 0) return rs.slice(open + 1, i);
+/** 1 SALT in wei: the allocation file stores every balance as 0x-hex wei. */
+const WEI_PER_SALT = 10n ** 18n;
+
+/** Whole SALT from a 0x-hex wei balance. A sub-SALT remainder means the file is not what we expect. */
+function saltFromWei(hex, address) {
+  if (typeof hex !== "string" || !/^0x[0-9a-fA-F]+$/.test(hex)) {
+    throw new Error(`genesis alloc: bad balance for ${address}: ${JSON.stringify(hex)}`);
   }
-  return null;
-}
-
-function resolveAddressConst(rs, name) {
-  const m = rs.match(new RegExp(`pub const ${name}: Address = Address\\(\\[([^\\]]*)\\]\\);`));
-  if (!m) throw new Error(`genesis: address constant ${name} not found`);
-  const inner = m[1].replace(/\/\/[^\n]*/g, "").trim();
-  const rep = inner.match(/^(0x[0-9a-fA-F]{1,2})\s*;\s*20$/);
-  const bytes = rep ? Array(20).fill(rep[1]) : inner.split(",").map((b) => b.trim()).filter(Boolean);
-  if (bytes.length !== 20) throw new Error(`genesis: ${name} has ${bytes.length} bytes, expected 20`);
-  return `0x${bytes.map((b) => Number.parseInt(b, 16).toString(16).padStart(2, "0")).join("")}`;
-}
-
-function resolveAmount(rs, token) {
-  if (/^[0-9_]+$/.test(token)) return BigInt(token.replace(/_/g, "")).toString();
-  const m = rs.match(new RegExp(`pub const ${token}: u64 = ([0-9_]+);`));
-  if (!m) throw new Error(`genesis: amount constant ${token} not found`);
-  return BigInt(m[1].replace(/_/g, "")).toString();
+  const wei = BigInt(hex);
+  if (wei % WEI_PER_SALT !== 0n) {
+    throw new Error(`genesis alloc: ${address} balance ${wei} wei is not a whole SALT`);
+  }
+  return (wei / WEI_PER_SALT).toString();
 }
 
 /**
- * The funded accounts of `GenesisConfig::testnet_beta` (chain 40204): every
- * `account(CONST, AMOUNT)` call, with CONST resolved to its byte-array address and AMOUNT (whole
- * SALT) resolved from a literal or a `u64` constant. Zero-balance system accounts built by helper
- * functions (the CREATE2 factory) are not SALT holders and are already in the book's `genesis`.
+ * The funded accounts of the live chain's block-0 allocation
+ * (`core/economics/assets/tok1b/tok1b-alloc.json`), one row per account with a non-zero balance.
+ *
+ * `bucket` is the allocation's own name for the account (TREASURY, NODE_GRANT_POOL, RESERVE_A, …) or
+ * null for a funded account that is not a bucket (a funded contract such as EntryPoint, or the
+ * emission pool holder) — those are labelled from the address book.
+ *
+ * Why not `core/economics/src/genesis.rs`: that file still carries `GenesisConfig::testnet_beta`, an
+ * r1005-era allocation the live chain has not used since r1006. Reading it labelled the wrong
+ * accounts and left the real treasury and faucet of every later network unlabelled.
+ *
+ * Fail-closed: another profile's file, a malformed balance, a sub-SALT balance, a bucket with no
+ * funded account, or an empty account list is an error, never a partial list.
  */
-export function parseGenesisAllocations(rs) {
-  const body = bodyOfFn(rs, "testnet_beta");
-  if (body === null) throw new Error("genesis: fn testnet_beta not found in genesis.rs");
-  const out = [];
-  for (const m of body.matchAll(/^\s*account\(\s*([A-Z0-9_]+)\s*,\s*([A-Z0-9_]+)\s*\)/gm)) {
-    out.push({ constName: m[1], address: resolveAddressConst(rs, m[1]), genesisSalt: resolveAmount(rs, m[2]) });
+export function parseGenesisAllocations(alloc) {
+  const format = String(alloc?.format ?? "");
+  if (!format.startsWith("tok1b-genesis-alloc/")) {
+    throw new Error(`genesis alloc: unsupported format ${JSON.stringify(alloc?.format)} (expected tok1b-genesis-alloc/*)`);
   }
-  if (out.length === 0) throw new Error("genesis: testnet_beta lists no account(...) entries");
+  if (!Array.isArray(alloc.accounts)) throw new Error("genesis alloc: accounts is not an array");
+  const bucketOf = new Map();
+  for (const [name, address] of Object.entries(alloc.buckets ?? {})) {
+    if (typeof address !== "string" || !ADDRESS_RE.test(address)) {
+      throw new Error(`genesis alloc: bucket ${name} is not a 20-byte hex: ${address}`);
+    }
+    bucketOf.set(address.toLowerCase(), name);
+  }
+  const out = [];
+  const fundedBuckets = new Set();
+  for (const account of alloc.accounts) {
+    if (typeof account?.address !== "string" || !ADDRESS_RE.test(account.address)) {
+      throw new Error(`genesis alloc: account address is not a 20-byte hex: ${JSON.stringify(account?.address)}`);
+    }
+    const genesisSalt = saltFromWei(account.balance, account.address);
+    if (genesisSalt === "0") continue;
+    const bucket = bucketOf.get(account.address.toLowerCase()) ?? null;
+    if (bucket) fundedBuckets.add(bucket);
+    out.push({ address: account.address.toLowerCase(), bucket, genesisSalt });
+  }
+  const unfunded = [...bucketOf.values()].filter((name) => !fundedBuckets.has(name));
+  if (unfunded.length) throw new Error(`genesis alloc: bucket(s) with no funded account: ${unfunded.join(", ")}`);
+  if (out.length === 0) throw new Error("genesis alloc: no funded accounts");
   return out;
+}
+
+const BOOK_SECTIONS = ["contracts", "accounts", "genesis", "precompiles", "aaStack"];
+
+/**
+ * Every named address in the book, first name wins, plus `emissionPoolHolder` (a book scalar that is
+ * not inside a section). Used to label a funded genesis account that the allocation does not bucket.
+ */
+function bookNamesByAddress(book) {
+  const byAddress = new Map();
+  const add = (name, address) => {
+    if (typeof address !== "string" || !ADDRESS_RE.test(address)) return;
+    const key = address.toLowerCase();
+    if (!byAddress.has(key)) byAddress.set(key, name);
+  };
+  for (const section of BOOK_SECTIONS) {
+    for (const [name, address] of Object.entries(book?.[section] ?? {})) add(name, address);
+  }
+  add("emissionPoolHolder", book?.emissionPoolHolder);
+  return byAddress;
 }
 
 /**
@@ -109,7 +144,7 @@ export function parseGenesisAllocations(rs) {
  * chain constant in PascalCase), attach descriptions and genesis labels, and fail closed on any
  * precompile without a description or genesis account without a label.
  */
-export function buildChainConstants({ book, precompileRs, genesisRs, descriptions, genesisLabels }) {
+export function buildChainConstants({ book, precompileRs, genesisAlloc, descriptions, genesisLabels }) {
   if (book?.chainId !== 40204) throw new Error(`book chainId is ${book?.chainId}, expected 40204`);
   const byAddr = new Map();
   for (const [name, a] of Object.entries(book.precompiles ?? {})) {
@@ -131,10 +166,12 @@ export function buildChainConstants({ book, precompileRs, genesisRs, description
     });
   if (missing.length) throw new Error(`no catalog description for precompile(s): ${missing.join(", ")}`);
 
+  const bookNames = bookNamesByAddress(book);
   const unlabeled = [];
-  const genesisAllocations = parseGenesisAllocations(genesisRs).map((g) => {
-    const label = genesisLabels[g.constName];
-    if (!label) unlabeled.push(g.constName);
+  const genesisAllocations = parseGenesisAllocations(genesisAlloc).map((g) => {
+    const key = g.bucket ?? bookNames.get(g.address);
+    const label = key ? genesisLabels[key] : undefined;
+    if (!label) unlabeled.push(key ? `${key} (${g.address})` : g.address);
     return { address: g.address, label: label ?? "", genesisSalt: g.genesisSalt };
   });
   if (unlabeled.length) throw new Error(`no label for genesis account(s): ${unlabeled.join(", ")}`);
@@ -148,7 +185,7 @@ export function serializeChainConstants(constants) {
       {
         $comment:
           "GENERATED by `pnpm sync-addresses` from citrate-chain (contracts/addresses/40204.json, " +
-          "core/execution/src/precompiles/mod.rs, core/economics/src/genesis.rs). Do not edit by hand.",
+          "core/execution/src/precompiles/mod.rs, core/economics/assets/tok1b/tok1b-alloc.json). Do not edit by hand.",
         chainId: 40204,
         precompiles: constants.precompiles,
         genesisAllocations: constants.genesisAllocations,

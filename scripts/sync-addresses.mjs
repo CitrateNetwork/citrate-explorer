@@ -6,7 +6,9 @@
  *   src/generated/chainConstants.json  precompile catalog + genesis SALT allocations, built from
  *                                      the book's `precompiles`, core/execution/src/precompiles/mod.rs
  *                                      (PURE_PRECOMPILE_ADDRESSES, AGENT_FORK_PRECOMPILE_ADDRESSES)
- *                                      and core/economics/src/genesis.rs (testnet_beta)
+ *                                      and core/economics/assets/tok1b/tok1b-alloc.json (block-0
+ *                                      SALT per account, labelled from the allocation's buckets and
+ *                                      the book)
  *
  * Usage:
  *   pnpm sync-addresses [--chain <citrate-chain dir>] [--only book|constants] [--check]
@@ -42,7 +44,7 @@ const CHAIN = resolve(argValue("--chain") ?? process.env.CITRATE_CHAIN_DIR ?? re
 const INPUTS = {
   book: resolve(CHAIN, "contracts", "addresses", "40204.json"),
   precompiles: resolve(CHAIN, "core", "execution", "src", "precompiles", "mod.rs"),
-  genesis: resolve(CHAIN, "core", "economics", "src", "genesis.rs"),
+  genesisAlloc: resolve(CHAIN, "core", "economics", "assets", "tok1b", "tok1b-alloc.json"),
 };
 const OUTPUTS = {
   book: resolve(REPO_ROOT, "src", "generated", "addresses.json"),
@@ -60,8 +62,9 @@ const read = (p) => {
 
 const canonical = JSON.parse(read(INPUTS.book));
 
-// Minimum-shape gate: a malformed book must NOT pollute the vendored copy.
-for (const k of ["chainId", "contracts", "aaStack"]) {
+// Minimum-shape gate: a malformed book must NOT pollute the vendored copy. `aaStack` is optional —
+// r1007 had one, the tok1b book does not (its AA contracts sit in `contracts`).
+for (const k of ["chainId", "contracts"]) {
   if (!(k in canonical)) fail(`canonical is missing required key: ${k}`);
 }
 if (canonical.chainId !== 40204) fail(`canonical chainId is ${canonical.chainId}, expected 40204`);
@@ -83,7 +86,7 @@ if (ONLY !== "book") {
       buildChainConstants({
         book: canonical,
         precompileRs: read(INPUTS.precompiles),
-        genesisRs: read(INPUTS.genesis),
+        genesisAlloc: JSON.parse(read(INPUTS.genesisAlloc)),
         descriptions: PRECOMPILE_DESCRIPTIONS,
         genesisLabels: GENESIS_LABELS,
       }),
