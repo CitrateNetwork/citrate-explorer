@@ -33,18 +33,22 @@ export const PRECOMPILE_DESCRIPTIONS = {
   X402Eip712Verify: "Precompile: verify an x402 EIP-712 payment signature.",
   X402TransferAuthVerify: "Precompile: verify an x402 transfer authorization.",
   X402BatchPaymentVerify: "Precompile: verify a batch of x402 payments.",
+  Mldsa65Verify: "Precompile: ML-DSA-65 (FIPS 204) post-quantum signature verification.",
+  StarkVerify: "Precompile: verify a STARK proof.",
 };
 
-/** Label per genesis account constant in citrate-chain `GenesisConfig::testnet_beta`. */
+/**
+ * Label per genesis account, keyed by the allocation's bucket name (TREASURY, NODE_GRANT_POOL,
+ * RESERVE_A…) or, for a funded account the allocation does not bucket, by its address-book name
+ * (`EntryPoint`, `emissionPoolHolder`).
+ */
 export const GENESIS_LABELS = {
-  TESTNET_TREASURY_ADDRESS: "Genesis treasury",
-  TESTNET_FAUCET_ADDRESS: "Reserve",
-  TESTNET_DEPLOYER_ADDRESS: "Deployer",
-  TESTNET_TEAM_ADDRESS: "Team / dev",
-  TESTNET_VALIDATOR_ADDRESS: "Validator coinbase",
-  FAUCET_SIGNER_ADDRESS: "Testnet faucet",
-  VALIDATOR_STAKER_1_ADDRESS: "Validator staker 1",
-  VALIDATOR_STAKER_2_ADDRESS: "Validator staker 2",
-  VALIDATOR_STAKER_3_ADDRESS: "Validator staker 3",
-  VALIDATOR_STAKER_4_ADDRESS: "Validator staker 4",
+  TREASURY: "Genesis treasury",
+  NODE_GRANT_POOL: "Node grant pool (block-0 stake grants)",
+  RESERVE_A: "Reserve A",
+  RESERVE_B: "Reserve B",
+  RESERVE_C: "Reserve C",
+  TEAM_VESTING: "Team vesting",
+  EntryPoint: "EntryPoint (paymaster gas deposit)",
+  emissionPoolHolder: "Emission pool holder (block subsidy)",
 };
