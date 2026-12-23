@@ -27,21 +27,22 @@ balance at any time. It's clearly a test/telemetry artifact.
 ## Pieces
 - `contracts/src/CitratePulse.sol` — the contract (9 Foundry tests, all green).
 - `contracts/script/DeployPulse.s.sol` — the deploy script.
-- `scripts/beacon/run.ts` — the keeper bot (`pnpm beacon`): one `pulse()` per block,
-  no overlapping in-flight txs, backs off on errors.
+- `scripts/beacon/run.ts` — the keeper bot (`pnpm beacon`): on supported networks,
+  it limits in-flight transactions with `BEACON_MAX_PENDING` (default 10).
 
-## Deploy + run (operator steps)
+## Current network (chain 40204, `bookKind: "tok1b"`)
+
+Keep the keeper service disabled. The script exits with status 1 before
+reading its key or contacting the RPC. Automatic restarts would repeat
+that refusal. Do not fund a keeper or deploy the pulse contract here.
+
+## Historical operator steps for networks that support the keeper
 
 The dedicated keeper key lives in `.env.beacon` (gitignored). Its address:
 
 ```
 KEEPER = 0xacA9CB582b800aeDf1992506C5758539a422ed6b
 ```
-
-> **Not on this network** (chain id 40204, `bookKind: "tok1b"` book): `pnpm beacon`
-> stops first with a named reason and sends nothing. Do not send SALT to the keeper
-> address and do not run the deploy below there. The steps are kept as the record for a
-> network that carries this path.
 
 This keeper address and any `CitratePulse` address recorded for a past run predate the
 2026-10-05 40204 re-roll. After a re-roll, fund the keeper again and redeploy; read
@@ -67,12 +68,12 @@ from this file.
    steady stream of `pulse()` txs with decoded `Pulse`/`PrimitiveProbe` events every
    block.
 
-## Production home
+### Historical production setup
 The bot is always-on, like the indexer — run it on the **same DigitalOcean droplet**
 (`INDEXER_DROPLET_HANDOFF.md`). Add a second container/systemd unit:
 `pnpm beacon`, restart=always, with `.env.beacon` mounted as a `chmod 600` secret.
 
-## Knobs
+### Settings on supported networks
 - `PULSE_TIP_WEI` (deploy/`setTip`) — native SALT reimbursed to the keeper per pulse.
 - `BEACON_MIN_INTERVAL_MS` — floor between pulses (default: as fast as blocks arrive).
 - `withdraw()` (owner) — pull the remaining treasury back any time.
