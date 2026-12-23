@@ -1,11 +1,11 @@
 /**
- * HUP US-7.1 AC2, against a real chain: deploy citrate-chain's OrganizationSBT + AgentSBT on a local
+ * HUP US-7.1 AC2, against a real chain: deploy the Chain organization, membership and agent contracts on a local
  * anvil (chain id 40204), then read them through the same code the explorer ships: the harness reads,
  * the /api/agents routes and the MCP getAgent tool. No mocks; every value comes from the deployed
  * contracts.
  *
  * Opt-in: needs `anvil` on PATH and CITRATE_AGENT_SBT_ARTIFACTS pointing at a forge `out/` that holds
- * AgentSBT.sol/AgentSBT.json and OrganizationSBT.sol/OrganizationSBT.json. `scripts/anvil-agent-sbt.sh`
+ * AgentSBT, OrganizationSBT and CitrateMemberSBT artifacts. `scripts/anvil-agent-sbt.sh`
  * builds them from the citrate-chain source and runs this file.
  *
  * Accounts are anvil's unlocked dev accounts (eth_accounts); no key material appears here.
@@ -87,6 +87,7 @@ suite("AgentSBT on a real anvil deploy", () => {
   let memberB: Address;
   let signer: Address;
   let org: Address;
+  let membership: Address;
   let sbt: Address;
   let agentAbi: Abi;
   let orgAbi: Abi;
@@ -141,7 +142,8 @@ suite("AgentSBT on a real anvil deploy", () => {
     orgAbi = orgArt.abi;
     agentAbi = agentArt.abi;
     org = await deploy(orgArt, [admin]);
-    sbt = await deploy(agentArt, [admin, org]);
+    membership = await deploy(artifact("CitrateMemberSBT"), [admin]);
+    sbt = await deploy(agentArt, [admin, org, membership]);
 
     process.env.NEXT_PUBLIC_CITRATE_RPC_URL = url;
     process.env.NEXT_PUBLIC_AGENT_SBT = sbt;
@@ -160,6 +162,11 @@ suite("AgentSBT on a real anvil deploy", () => {
   });
 
   // --- before any org or agent exists (today's 40204) -------------------------------------------
+
+  it("binds AgentSBT to the deployed CitrateMemberSBT", async () => {
+    const bound = await pub.readContract({ address: sbt, abi: agentAbi, functionName: "memberSbt" });
+    expect(String(bound).toLowerCase()).toBe(membership.toLowerCase());
+  });
 
   it("an empty registry reads as 'No agents registered yet.'", async () => {
     const src = { client: pub, address: sbt };
@@ -266,8 +273,8 @@ suite("AgentSBT on a real anvil deploy", () => {
   });
 
   it("a holder that sends its own mint reads as self-minted under the stored parent org (#3)", async () => {
-    // The member path (mintAgentAsMember) mints to msg.sender under the member org. This deploy has
-    // the owner-only mintAgent, so the owner mints to itself: the same on-chain shape for the
+    // The member path (mintAgentAsMember) mints to msg.sender under the member org. Here the
+    // owner uses mintAgent to mint to itself, which has the same on-chain shape for the
     // explorer (Transfer(0, holder, id) in a tx the holder sent, parent org from getAgent).
     const orgDid = (i: number) => keccak256(stringToBytes(`did:citrate:org:explorer-anvil-test-${i}`));
     for (let i = 1; i <= 3; i++) await send(org, orgAbi, "mintOrg", [admin, orgDid(i), signer, []]);
