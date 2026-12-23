@@ -119,9 +119,9 @@ Nothing signs automatically. The agent can only prepare.
 4. **Sign.** `execute()` is the only function that reaches the wallet, through kit
    `executeWrite`: the approval must be for exactly this preparation, unused, on the
    same path, within 120 s (`src/lib/contract/writePaths.test.ts` pins this). The user signs in
-   their own wallet (wagmi `sendTransaction`, chain 40204), or, where the existing
-   relay policy allows the call (value 0, allowlisted target, gas within the cap),
-   signs an EIP-712 ForwardRequest for `/api/relay`.
+   their own wallet (wagmi `sendTransaction`, chain 40204). The gasless option
+   stays disabled even if a build inherited a previous forwarder address.
+   The relay returns `501 relay_unavailable_on_network` after request checks.
 5. **Log.** prepared and edited (server, `/api/agent/prepare` and the chat tool),
    approved, rejected, submitted, executed and failed (`/api/agent/write-events`)
    are appended to the user's thread as sealed `system` messages

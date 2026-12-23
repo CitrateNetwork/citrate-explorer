@@ -59,6 +59,12 @@ afterEach(() => {
 });
 
 describe("/api/relay on a network without relayer transactions", () => {
+  it("keeps sponsored signing unavailable when a build inherits the old forwarder address", async () => {
+    vi.stubEnv("NEXT_PUBLIC_FORWARDER_ADDRESS", "0x" + "f0".repeat(20));
+    const { PROJECT_ADDRESSES } = await import("@/lib/citrate/addresses");
+    expect(PROJECT_ADDRESSES.forwarder).toBeUndefined();
+  });
+
   it("answers a policy-accepted request with the typed refusal (501)", async () => {
     const { POST } = await import("./route");
     const { RELAY_UNAVAILABLE_CODE } = await import("@/lib/relay/unavailable");
