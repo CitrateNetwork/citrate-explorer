@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+import { createPublicClient, http, isHash } from "viem";
 import { spawn, execFileSync } from "node:child_process";
 import { createServer, type Server } from "node:http";
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
@@ -75,18 +76,34 @@ describe.skipIf(!LIVE)("live: forge and hardhat against the verification routes"
     return ((await res.json()) as { result: unknown }).result;
   }
 
-  async function indexCreation(address: string, txHash: string) {
-    const r = (await rpcCall("eth_getTransactionReceipt", [txHash])) as { blockNumber: string; blockHash: string; from: string };
+  const local = createPublicClient({ transport: http(rpc, { timeout: 5000, retryCount: 0 }) });
+
+  async function indexCreation(txHash: string, expectedAddress?: string) {
+    if (!txHash || !isHash(txHash)) throw new Error("Anvil deployment returned no valid transaction hash");
+    // eth_sendTransaction can return before Anvil mines the local deployment.
+    const r = await local.waitForTransactionReceipt({
+      hash: txHash,
+      checkReplacement: false,
+      pollingInterval: 100,
+      timeout: 15_000,
+    });
+    if (r.status !== "success") throw new Error(`Anvil deployment ${txHash} failed with status ${r.status}`);
+    if (!r.contractAddress) throw new Error(`Anvil deployment ${txHash} returned no contract address`);
+    const address = r.contractAddress.toLowerCase();
+    if (expectedAddress && address !== expectedAddress.toLowerCase()) {
+      throw new Error(`Anvil deployed ${txHash} at ${address}, expected ${expectedAddress}`);
+    }
     await ctx.db.insert(transactions).values({
       hash: txHash.toLowerCase(),
       blockHash: r.blockHash,
-      blockHeight: Number(BigInt(r.blockNumber)),
+      blockHeight: Number(r.blockNumber),
       from: r.from.toLowerCase(),
       to: null,
       status: 1,
-      createdContract: address.toLowerCase(),
+      createdContract: address,
       timestamp: Math.floor(Date.now() / 1000),
     });
+    return address;
   }
 
   function forgeCreate(target: string, extra: string[] = []) {
@@ -114,7 +131,7 @@ describe.skipIf(!LIVE)("live: forge and hardhat against the verification routes"
     deployed.lib = forgeCreate("src/Fixture.sol:FixtureMath");
     deployed.counter = forgeCreate("src/Fixture.sol:FixtureCounter", ["--libraries", `src/Fixture.sol:FixtureMath:${deployed.lib.address}`, "--constructor-args", "7", "citrate fixture"]);
     deployed.plain = forgeCreate("src/Fixture.sol:FixturePlain");
-    for (const d of Object.values(deployed)) await indexCreation(d.address, d.txHash);
+    for (const d of Object.values(deployed)) await indexCreation(d.txHash, d.address);
 
     server = createServer((req, res) => {
       const chunks: Buffer[] = [];
@@ -176,9 +193,7 @@ describe.skipIf(!LIVE)("live: forge and hardhat against the verification routes"
     const art = (n: string) => JSON.parse(readFileSync(join(dir, `artifacts/contracts/Fixture.sol/${n}.json`), "utf8"));
     const deploy = async (data: string) => {
       const txHash = (await rpcCall("eth_sendTransaction", [{ from: FROM, data, gas: "0x989680" }])) as string;
-      const rc = (await rpcCall("eth_getTransactionReceipt", [txHash])) as { contractAddress: string };
-      await indexCreation(rc.contractAddress, txHash);
-      return rc.contractAddress.toLowerCase();
+      return indexCreation(txHash);
     };
     const lib = await deploy(art("FixtureMath").bytecode);
     const c = art("FixtureCounter");
