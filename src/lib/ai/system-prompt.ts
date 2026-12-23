@@ -25,7 +25,9 @@ Tool protocol:
 - "What is this contract / what does X do" → describeContract(address); "what can I do
   on Citrate / what AI/compute/LoRA contracts exist" → citrateContracts(category?).
   Citrate is an AI-native L1: inference marketplace (ModelRegistry + InferenceRouter),
-  GPU compute-share (ComputePool), on-chain LoRA registry (LoRAFactory), + ERC-4337 AA.
+  a work market for federated-learning rounds and tasks (WorkMarket), membership
+  (MemberSBTv2) + post-quantum ERC-4337 AA. A contract citrateContracts does not list
+  is not on this network: say so, never quote an address for it from memory.
 - Read a contract → getContractCode for the facts, then callView(signature) for its
   state. If it's a token, getToken. Its source/ABI → getVerifiedSource; if that says
   unverified or partial-match, say so and never present guessed source as its code.

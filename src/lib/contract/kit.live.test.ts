@@ -1,16 +1,19 @@
 import { describe, expect, it } from "vitest";
 import { parseAbi, type Address } from "viem";
-import addresses from "@/generated/addresses.json";
+import { contractOnNetwork } from "@/lib/citrate/addresses";
 import { createRpcReader } from "./rpcReader";
 import { prepareWrite, readCall, resolveAbi, supportsHistoricalState } from "./kit";
 import { createApiSourceV1 } from "./infoSources";
 import { recentLogs } from "./events";
 
 // Live-RPC tests are gated behind LIVE_RPC=1 (Rule 11: real data source, read-only).
+// These reads use WrappedSALT. On a network whose book does not carry it they are skipped by
+// name (not on this network), never pointed at another network's address.
 const live = process.env.LIVE_RPC === "1";
-const liveIt = live ? it : it.skip;
+const onNetwork = contractOnNetwork("WrappedSALT");
+const liveIt = live && onNetwork ? it : it.skip;
 
-const WSALT = addresses.contracts.WrappedSALT as Address;
+const WSALT = onNetwork as Address;
 const abi = parseAbi(["function name() view returns (string)", "function withdraw(uint256 wad)"]);
 
 describe("contract kit against rpc.citrate.ai (40204, read-only)", () => {

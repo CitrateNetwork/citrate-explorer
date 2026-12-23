@@ -28,6 +28,8 @@ export const PRECOMPILE_DESCRIPTIONS = {
   LoraApply: "Agent precompile: apply a LoRA adapter, W + (alpha / r)(B . A), on one Q16.16 tile.",
   LoraMerge: "Agent precompile: weighted merge of LoRA adapters on one Q16.16 tile (federated-learning aggregate checks).",
   Ed25519Verify: "Precompile: Ed25519 signature verification.",
+  Mldsa65Verify: "Precompile: ML-DSA-65 (FIPS 204) signature verification, used by post-quantum accounts.",
+  StarkVerify: "Precompile: hash-based STARK proof verification, used by the membership proof.",
   MemoryAnchorVerify: "Agent precompile: verify a nightly memory-anchor inclusion proof against its day commitment.",
   AgentOps: "Agent precompile: DeviceLink and DeviceRevocation signature checks (agent device binding).",
   X402Eip712Verify: "Precompile: verify an x402 EIP-712 payment signature.",
@@ -47,4 +49,19 @@ export const GENESIS_LABELS = {
   VALIDATOR_STAKER_2_ADDRESS: "Validator staker 2",
   VALIDATOR_STAKER_3_ADDRESS: "Validator staker 3",
   VALIDATOR_STAKER_4_ADDRESS: "Validator staker 4",
+};
+
+/**
+ * Label per funded block-0 account of a `bookKind: "tok1b"` book, keyed by the name the book gives
+ * the address (a `contracts` or `accounts` key, or `emissionPoolHolder`).
+ */
+export const TOK1B_GENESIS_LABELS = {
+  emissionPoolHolder: "Emission pool",
+  Treasury: "Treasury",
+  RESERVE_A: "Reserve A",
+  RESERVE_B: "Reserve B",
+  RESERVE_C: "Reserve C",
+  TeamVesting: "Team vesting",
+  NodeGrantPool: "Node grant pool",
+  EntryPoint: "EntryPoint (paymaster deposit)",
 };

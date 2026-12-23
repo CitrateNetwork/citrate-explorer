@@ -6,7 +6,14 @@
  * Inputs (all from one citrate-chain checkout):
  *   - contracts/addresses/40204.json            the address book (its `precompiles` section)
  *   - core/execution/src/precompiles/mod.rs     PURE_PRECOMPILE_ADDRESSES + AGENT_FORK_PRECOMPILE_ADDRESSES
- *   - core/economics/src/genesis.rs             GenesisConfig::testnet_beta (the 40204 genesis accounts)
+ *   - core/economics/src/genesis.rs             GenesisConfig::testnet_beta (the 40204 genesis accounts
+ *                                                of a book with no `bookKind`: r1005 to r1007)
+ *   - core/economics/assets/tok1b/tok1b-alloc.json  the block-0 accounts of a `bookKind: "tok1b"` book
+ *
+ * A `bookKind: "tok1b"` book has no `aaStack` section and its genesis is not `testnet_beta`: its
+ * funded block-0 accounts come from tok1b-alloc.json, labelled by the name the book gives each
+ * address, and the precompile catalog also reads PQ_PRECOMPILE_ADDRESSES and marks the entries of
+ * TOK1B_RETIRED_PRECOMPILE_ADDRESSES as retired.
  */
 
 const PRECOMPILE_TABLES = [
@@ -58,6 +65,94 @@ export function parsePrecompileTables(rs) {
   return out;
 }
 
+/** True for a book written by citrate-chain `scripts/genesis/tok1b/network_cut.py`. */
+export function isTok1bBook(book) {
+  return book?.bookKind === "tok1b";
+}
+
+/** The rows of one `pub const NAME: [[u8; 20]; N] = [ ... ];` table: `[element, shortAddress]`. */
+function tableRows(rs, table) {
+  const m = rs.match(new RegExp(`pub const ${table}: \\[\\[u8; 20\\]; (\\d+)\\] = \\[([\\s\\S]*?)\\n\\];`));
+  if (!m) throw new Error(`precompiles: ${table} not found in mod.rs`);
+  const rows = m[2].split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("//"));
+  const out = rows.map((row) => {
+    const r = row.match(/^([A-Za-z0-9_:.]+),\s*\/\/\s*(0x[0-9A-Fa-f]+)\b/);
+    if (!r) throw new Error(`precompiles: cannot parse ${table} element: ${row}`);
+    return [r[1], r[2]];
+  });
+  if (out.length !== Number(m[1])) throw new Error(`precompiles: ${table} declares ${m[1]} entries but lists ${out.length}`);
+  return out;
+}
+
+/**
+ * The two precompile tables that only apply on a TOK1B genesis: the post-quantum precompiles the
+ * bridge adds (`pq`), and the addresses it turns into always-failing reserved slots (`retired`).
+ * Fails if either table is missing or malformed.
+ */
+export function parseTok1bPrecompileTables(rs) {
+  const pq = tableRows(rs, "PQ_PRECOMPILE_ADDRESSES").map(([element, short]) => ({
+    address: shortToAddress(short),
+    constName: element.split("::").pop(),
+    table: "pq",
+  }));
+  const retired = tableRows(rs, "TOK1B_RETIRED_PRECOMPILE_ADDRESSES").map(([, short]) => shortToAddress(short));
+  return { pq, retired };
+}
+
+const GRAINS_PER_SALT = 10n ** 18n;
+
+/** Every name a tok1b book gives an address: contracts, block-0 accounts, the emission pool holder. */
+function tok1bBookNames(book) {
+  const names = new Map();
+  const put = (name, a) => {
+    if (typeof a !== "string" || !ADDRESS_RE.test(a)) throw new Error(`book entry ${name} is not a 20-byte hex: ${a}`);
+    if (!names.has(a.toLowerCase())) names.set(a.toLowerCase(), name);
+  };
+  for (const [name, a] of Object.entries(book.contracts ?? {})) put(name, a);
+  for (const [name, a] of Object.entries(book.accounts ?? {})) put(name, a);
+  if (book.emissionPoolHolder !== undefined) put("emissionPoolHolder", book.emissionPoolHolder);
+  return names;
+}
+
+/**
+ * The funded block-0 accounts of a TOK1B genesis, from citrate-chain
+ * `core/economics/assets/tok1b/tok1b-alloc.json`: every account with a non-zero balance, named by
+ * the book. Fails closed when the allocation file is not the one the book was cut from (a
+ * contract address disagrees), when a funded account has no name in the book, or when a balance
+ * is not a whole number of SALT.
+ */
+export function parseTok1bAllocations(alloc, book) {
+  if (alloc?.profile !== "tok1b" || !Array.isArray(alloc.accounts)) throw new Error("genesis: tok1b-alloc.json is not a tok1b allocation file");
+  for (const [name, a] of Object.entries(alloc.contracts ?? {})) {
+    const inBook = book.contracts?.[name];
+    if (typeof inBook !== "string" || inBook.toLowerCase() !== String(a).toLowerCase()) {
+      throw new Error(`genesis: tok1b-alloc.json and the book disagree on ${name} (${a} vs ${inBook ?? "absent"})`);
+    }
+  }
+  const names = tok1bBookNames(book);
+  const out = [];
+  for (const acct of alloc.accounts) {
+    let grains;
+    try {
+      grains = BigInt(acct.balance);
+    } catch {
+      throw new Error(`genesis: tok1b-alloc.json account ${acct.address} has an unreadable balance`);
+    }
+    if (grains === 0n) continue;
+    const address = String(acct.address).toLowerCase();
+    if (!ADDRESS_RE.test(address)) throw new Error(`genesis: tok1b-alloc.json account address is not a 20-byte hex: ${acct.address}`);
+    const bookName = names.get(address);
+    if (!bookName) throw new Error(`genesis: funded block-0 account ${address} has no name in the book`);
+    if (grains % GRAINS_PER_SALT !== 0n) throw new Error(`genesis: ${bookName} holds a fraction of one SALT in block 0`);
+    out.push({ bookName, address, genesisSalt: (grains / GRAINS_PER_SALT).toString() });
+  }
+  if (out.length === 0) throw new Error("genesis: tok1b-alloc.json lists no funded account");
+  return out.sort((x, y) => {
+    const d = BigInt(y.genesisSalt) - BigInt(x.genesisSalt);
+    return d > 0n ? 1 : d < 0n ? -1 : x.address < y.address ? -1 : 1;
+  });
+}
+
 function bodyOfFn(rs, name) {
   const start = rs.search(new RegExp(`fn ${name}\\s*\\(`));
   if (start < 0) return null;
@@ -104,19 +199,41 @@ export function parseGenesisAllocations(rs) {
   return out;
 }
 
+/** Prefix of the purpose of a precompile slot a TOK1B genesis turns into an always-failing address. */
+export const RETIRED_PREFIX = "Retired on this network (every call fails). Before: ";
+
 /**
  * Merge the book's precompiles with the chain tables (by address; a book name wins, else the
  * chain constant in PascalCase), attach descriptions and genesis labels, and fail closed on any
  * precompile without a description or genesis account without a label.
+ *
+ * @param {object} input
+ * @param {any} input.book
+ * @param {string} input.precompileRs
+ * @param {string} [input.genesisRs] genesis.rs, read only for a book with no `bookKind`
+ * @param {Record<string, string>} input.descriptions
+ * @param {Record<string, string>} [input.genesisLabels] labels for the testnet_beta accounts
+ * @param {any} [input.allocJson] parsed tok1b-alloc.json, required for a `bookKind: "tok1b"` book
+ * @param {Record<string, string>} [input.tok1bGenesisLabels] labels by book name for a tok1b book
  */
-export function buildChainConstants({ book, precompileRs, genesisRs, descriptions, genesisLabels }) {
+export function buildChainConstants({
+  book,
+  precompileRs,
+  genesisRs = "",
+  descriptions,
+  genesisLabels = {},
+  allocJson,
+  tok1bGenesisLabels = {},
+}) {
   if (book?.chainId !== 40204) throw new Error(`book chainId is ${book?.chainId}, expected 40204`);
   const byAddr = new Map();
   for (const [name, a] of Object.entries(book.precompiles ?? {})) {
     if (typeof a !== "string" || !ADDRESS_RE.test(a)) throw new Error(`book precompile ${name} is not a 20-byte hex: ${a}`);
     byAddr.set(a.toLowerCase(), { name, sources: ["book"] });
   }
-  for (const e of parsePrecompileTables(precompileRs)) {
+  const tok1b = isTok1bBook(book);
+  const tok1bTables = tok1b ? parseTok1bPrecompileTables(precompileRs) : { pq: [], retired: [] };
+  for (const e of [...parsePrecompileTables(precompileRs), ...tok1bTables.pq]) {
     const hit = byAddr.get(e.address);
     if (hit) hit.sources.push(`chain:${e.table}`);
     else byAddr.set(e.address, { name: pascalFromConst(e.constName), sources: [`chain:${e.table}`] });
@@ -127,9 +244,24 @@ export function buildChainConstants({ book, precompileRs, genesisRs, description
     .map(([address, v]) => {
       const purpose = descriptions[v.name];
       if (!purpose) missing.push(`${v.name} (${address})`);
+      if (tok1bTables.retired.includes(address)) {
+        return { address, name: v.name, purpose: `${RETIRED_PREFIX}${purpose ?? ""}`, sources: [...v.sources, "chain:retired"] };
+      }
       return { address, name: v.name, purpose: purpose ?? "", sources: v.sources };
     });
   if (missing.length) throw new Error(`no catalog description for precompile(s): ${missing.join(", ")}`);
+
+  if (tok1b) {
+    if (allocJson === undefined) throw new Error("genesis: a tok1b book needs core/economics/assets/tok1b/tok1b-alloc.json");
+    const noLabel = [];
+    const allocations = parseTok1bAllocations(allocJson, book).map((g) => {
+      const label = tok1bGenesisLabels[g.bookName];
+      if (!label) noLabel.push(g.bookName);
+      return { address: g.address, label: label ?? "", genesisSalt: g.genesisSalt };
+    });
+    if (noLabel.length) throw new Error(`no label for genesis account(s): ${noLabel.join(", ")}`);
+    return { precompiles, genesisAllocations: allocations, bookKind: "tok1b" };
+  }
 
   const unlabeled = [];
   const genesisAllocations = parseGenesisAllocations(genesisRs).map((g) => {
@@ -147,8 +279,11 @@ export function serializeChainConstants(constants) {
     JSON.stringify(
       {
         $comment:
-          "GENERATED by `pnpm sync-addresses` from citrate-chain (contracts/addresses/40204.json, " +
-          "core/execution/src/precompiles/mod.rs, core/economics/src/genesis.rs). Do not edit by hand.",
+          constants.bookKind === "tok1b"
+            ? "GENERATED by `pnpm sync-addresses` from citrate-chain (contracts/addresses/40204.json, " +
+              "core/execution/src/precompiles/mod.rs, core/economics/assets/tok1b/tok1b-alloc.json). Do not edit by hand."
+            : "GENERATED by `pnpm sync-addresses` from citrate-chain (contracts/addresses/40204.json, " +
+              "core/execution/src/precompiles/mod.rs, core/economics/src/genesis.rs). Do not edit by hand.",
         chainId: 40204,
         precompiles: constants.precompiles,
         genesisAllocations: constants.genesisAllocations,

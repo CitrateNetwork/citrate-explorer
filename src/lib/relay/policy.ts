@@ -48,8 +48,10 @@ function envExtraTargets(): string[] {
 
 /**
  * The set of `to` targets the relay is willing to sponsor: the federation's
- * canonical contract table plus the ERC-4337 AA stack (both already lowercased
- * in the canonical source), optionally extended by `RELAY_TARGET_ALLOWLIST`.
+ * canonical contract table plus the book's `aaStack` section when it has one
+ * (both already lowercased in the canonical source; a book with no such section
+ * carries its account contracts in the contract table), optionally extended by
+ * `RELAY_TARGET_ALLOWLIST`.
  * Recomputed per call so env overrides apply without a cold start in tests/ops.
  */
 export function sponsorableTargets(): ReadonlySet<string> {

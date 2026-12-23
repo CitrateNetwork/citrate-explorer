@@ -10,8 +10,12 @@
  * Labelled sections: `contracts`, `aaStack`, `genesis`, `governance`
  * (GOVERNANCE / GUARDIAN) and the top-level single-contract keys
  * (`CitrateMemberSBT`, `MembershipStakeVault`). `precompiles` are NOT labelled
- * here: they are native precompile slots, not deployed contracts. `deployer` and
- * `accounts` are EOAs and are skipped.
+ * here: they are native precompile slots, not deployed contracts. `deployer`,
+ * `accounts` and `emissionPoolHolder` are not labelled as contracts: on r1005 to
+ * r1007 they are EOAs; on a `bookKind: "tok1b"` book `accounts` are block-0 role
+ * accounts and the emission pool holder has no code. A `tok1b` book has no
+ * `aaStack` section and no top-level single-contract keys; an absent section
+ * labels nothing.
  *
  * Name precedence when seeding `contracts.name`:
  *  - a contract with a FULL verification of its indexed code
@@ -29,7 +33,7 @@ import { fullMatchName } from "./contractVerification";
 
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 /** Top-level keys of the book that are metadata or EOAs, not contracts. */
-const NON_CONTRACT_KEYS = new Set(["deployer", "accounts"]);
+const NON_CONTRACT_KEYS = new Set(["deployer", "accounts", "emissionPoolHolder"]);
 const SECTION_KEYS = ["contracts", "aaStack", "genesis", "governance"] as const;
 
 export interface BookLabel {
