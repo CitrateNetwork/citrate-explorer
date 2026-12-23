@@ -76,15 +76,15 @@ export function contractOnNetwork(name: string): Address | null {
   return typeof a === "string" && ADDRESS_RE.test(a) ? (a as Address) : null;
 }
 
-/** Deployment-specific addresses (set per environment; may be undefined).
- * The EIP-2771 forwarder for the explorer's gasless writes is distinct from
- * the EduStack `EduForwarder` in the canonical table — set this only when
- * the env is wired. */
+/**
+ * The Explorer relay always refuses sponsored writes. Keep the shared browser
+ * and agent configuration in sync with /api/relay even if a build inherited
+ * an old forwarder address. Wallet-paid writes use a separate path.
+ */
 export const PROJECT_ADDRESSES: {
-  /** EIP-2771 forwarder used for gasless writes (S-5). */
   forwarder?: Address;
 } = {
-  forwarder: process.env.NEXT_PUBLIC_FORWARDER_ADDRESS as Address | undefined,
+  forwarder: undefined,
 };
 
 /**
