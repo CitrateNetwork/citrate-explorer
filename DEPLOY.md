@@ -37,7 +37,7 @@ committed. Full list + how-to-generate in `.env.example`.
 | `NEXT_PUBLIC_CITRATE_CHAIN_ID` | public | `40204` |
 | `NEXT_PUBLIC_CITRATE_RPC_URL` | public | `https://rpc.citrate.ai` |
 | `NEXT_PUBLIC_CITRATE_WS_URL` | public | `wss://rpc.citrate.ai` |
-| `NEXT_PUBLIC_FORWARDER_ADDRESS` | public | EIP-2771 forwarder (after P-4 deploy) |
+| `NEXT_PUBLIC_FORWARDER_ADDRESS` | public | leave unset: the EIP-2771 relay is not available on this network (`/api/relay` answers 501) |
 | `CITRATE_RPC_FALLBACK` | server | optional direct-node URL (prefer TLS); unset = primary only |
 | `DATABASE_URL` | server (Vercel **+** indexer) | Neon pooled connection string |
 | `APP_MASTER_KEY` | server | `openssl rand -base64 32` — at-rest envelope key |
@@ -270,7 +270,7 @@ drain. Wire Sentry at the app boundary when a DSN is available (deferred from P-
 - [ ] `robots.txt` + `sitemap.xml` + `/opengraph-image` serve; canonical URL correct.
 - [ ] Consent banner appears for EU regions; `/privacy` `/terms` `/cookies` reachable.
 - [ ] Smoke the full flow on prod: omni-search → entity, **live DAG streams**, ask-the-agent answers, an API key works against `/api/v1`, an MCP client lists + calls tools.
-- [ ] Gasless write path: deploy `CitrateForwarder` (HANDOFF-P4) + set `NEXT_PUBLIC_FORWARDER_ADDRESS` + fund the relayer, then test one sponsored write.
+- [ ] Gasless relay: confirm `NEXT_PUBLIC_FORWARDER_ADDRESS` and `RELAYER_PRIVATE_KEY` are not set in any environment (the route reads neither and answers `501 relay_unavailable_on_network`).
 
 **Done = production:** `explorer.citrate.ai` serves live data, the agent answers,
 consent + legal are live, and monitoring is green.
@@ -281,4 +281,4 @@ consent + legal are live, and monitoring is green.
 - Hash-route → App Router per-entity SSR (shareable `/block/…` `/tx/…` `/address/…` URLs).
 - Sentry APM at the app boundary.
 - axe/Lighthouse CI gate.
-- Gasless writes go live once the forwarder is deployed + the relayer funded (P-4 handoff).
+- The EIP-2771 gasless relay is not on this network; `/api/relay` answers a typed refusal.

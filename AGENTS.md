@@ -24,9 +24,9 @@ when the DB isn't provisioned. See `CLAUDE.md`.
     Don't say "N confirmations."
   - each block: 1 **selected parent** + 0–10 **merge parents**; blocks are blue/red.
   - DAG topology + tips come from `citrate_getDagStats`.
-- **No native paymaster** → gasless writes use the app-layer EIP-2771
-  `CitrateForwarder` relayer (`/api/relay`). Verify the forwarder with
-  `eth_getCode` before routing to it.
+- **The gasless relay is not on this network** (hardening): the
+  EIP-2771 relay route (`/api/relay`) holds no signer and answers
+  `501 relay_unavailable_on_network`.
 - EVM-compatible **LVM**, Solidity ≤0.8.26 (EVM Cancun).
 - RPC: `https://rpc.citrate.ai` (443 → node 8545), `wss://rpc.citrate.ai`
   (443 → node 8546). There is no public `rpc.citrate.ai:8545` — the public

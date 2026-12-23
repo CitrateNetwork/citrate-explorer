@@ -60,7 +60,7 @@ describe("/api/relay hardening (PBA-L3c-011)", () => {
     const { POST } = await import("./route");
     const { relayMaxGas } = await import("@/lib/relay/policy");
     const max = relayMaxGas();
-    expect((await POST(relayReq({ gas: max.toString() }))).status).toBe(503); // policy passed; unprovisioned
+    expect((await POST(relayReq({ gas: max.toString() }))).status).toBe(501); // policy passed; network refusal
     expect((await POST(relayReq({ gas: (max + 1n).toString() }))).status).toBe(400);
   });
 
@@ -69,7 +69,7 @@ describe("/api/relay hardening (PBA-L3c-011)", () => {
     const { DEFAULT_MAX_PER_FROM_PER_HOUR } = await import("@/lib/relay/rateLimit");
     const sub = `rotator-${Math.random()}`;
     for (let i = 0; i < DEFAULT_MAX_PER_FROM_PER_HOUR; i++) {
-      expect((await POST(relayReq({ sub }))).status).toBe(503);
+      expect((await POST(relayReq({ sub }))).status).toBe(501);
     }
     const res = await POST(relayReq({ sub }));
     expect(res.status).toBe(429);
@@ -82,7 +82,7 @@ describe("/api/relay hardening (PBA-L3c-011)", () => {
     const sub = `CaseSub-${Math.random()}`;
     for (let i = 0; i < DEFAULT_MAX_PER_FROM_PER_HOUR; i++) await POST(relayReq({ sub }));
     expect((await POST(relayReq({ sub }))).status).toBe(429);
-    expect((await POST(relayReq({ sub: sub.toLowerCase() }))).status).toBe(503);
+    expect((await POST(relayReq({ sub: sub.toLowerCase() }))).status).toBe(501);
   });
 
   it("with the shared store configured, a store error fails CLOSED (429)", async () => {
@@ -149,7 +149,7 @@ describe("/api/relay edges (mutation kills)", () => {
     const { POST } = await import("./route");
     const { DEFAULT_MAX_PER_FROM_PER_HOUR } = await import("@/lib/relay/rateLimit");
     const from = "0x" + Math.floor(Math.random() * 1e12).toString(16).padStart(40, "b");
-    for (let i = 0; i < DEFAULT_MAX_PER_FROM_PER_HOUR; i++) expect((await POST(relayReq({ from }))).status).toBe(503);
+    for (let i = 0; i < DEFAULT_MAX_PER_FROM_PER_HOUR; i++) expect((await POST(relayReq({ from }))).status).toBe(501);
     const res = await POST(relayReq({ from }));
     expect(res.status).toBe(429);
     expect((await res.json()).error).toMatch(/per-from/);
