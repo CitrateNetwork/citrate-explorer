@@ -13,7 +13,14 @@ import { eq } from "drizzle-orm";
 import { migratedPglite } from "@/lib/db/tests/pglite";
 import { blocks, indexerState, logs, receipts, transactions } from "@/lib/db/schema";
 import { parseDagBlock, type DagBlock, type RawCitrateTx } from "@/lib/citrate/rpc";
-import { advanceCursor, ingestBlock, type ChainSource, type IngestReceipt } from "./ingest";
+import {
+  advanceCursor,
+  ingestBlock,
+  isRetryableWriteConflict,
+  withWriteConflictRetry,
+  type ChainSource,
+  type IngestReceipt,
+} from "./ingest";
 
 const h32 = (b: string) => "0x" + b.repeat(32);
 const A5 = h32("a5");
@@ -156,5 +163,104 @@ describe("cursor", () => {
     await ctx.db.insert(indexerState).values({ id: 1, genesisHash: h32("99") });
     await advanceCursor(ctx.db, 3);
     expect((await ctx.db.select().from(indexerState))[0]).toMatchObject({ lastHeight: 3, genesisHash: h32("99") });
+  });
+});
+
+/**
+ * A ChainDb whose write transaction aborts `failures` times with `err` before delegating to the
+ * real one — the shape of a deadlock under INDEXER_PARALLEL>1: Postgres rolled the transaction
+ * back, so the retry sees an unchanged database. Any other method is forwarded untouched.
+ */
+function conflictThenReal(db: Ctx["db"], err: unknown, failures = 1) {
+  let attempts = 0;
+  const proxy = new Proxy(db, {
+    get(target, prop) {
+      if (prop === "transaction") {
+        return async (fn: (tx: unknown) => Promise<unknown>) => {
+          attempts += 1;
+          if (attempts <= failures) throw err;
+          return target.transaction(fn as never);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return { db: proxy as Ctx["db"], attempts: () => attempts };
+}
+
+const pgError = (code: string, message = "server error") => Object.assign(new Error(message), { code });
+
+describe("concurrent write conflicts (explorer#40 item 2)", () => {
+  it("retries the block when Postgres deadlocks it, and lands it exactly once", async () => {
+    const flaky = conflictThenReal(ctx.db, pgError("40P01", "deadlock detected"));
+    const res = await ingestBlock(5, {
+      db: flaky.db,
+      source: source({ 5: block(A5, 5, [tx(T)]) }, () => receipt()),
+    });
+
+    expect(res).toMatchObject({ persisted: true, hash: A5, txCount: 1 });
+    expect(flaky.attempts()).toBe(2);
+    expect(await ctx.db.select().from(blocks)).toHaveLength(1);
+    expect(await ctx.db.select().from(transactions)).toHaveLength(1);
+    expect(await ctx.db.select().from(receipts)).toHaveLength(1);
+    expect(await ctx.db.select().from(logs)).toHaveLength(1);
+  });
+
+  it("finds a serialization failure nested in the driver's cause", async () => {
+    const nested = Object.assign(new Error("Failed query"), { cause: pgError("40001", "could not serialize access") });
+    const flaky = conflictThenReal(ctx.db, nested);
+    const res = await ingestBlock(5, {
+      db: flaky.db,
+      source: source({ 5: block(A5, 5, [tx(T)]) }, () => receipt()),
+    });
+    expect(res).toMatchObject({ persisted: true, hash: A5 });
+    expect(flaky.attempts()).toBe(2);
+  });
+
+  it("does not retry anything that is not a conflict, and surfaces it", async () => {
+    const flaky = conflictThenReal(ctx.db, pgError("23505", "duplicate key value violates unique constraint"));
+    await expect(
+      ingestBlock(5, { db: flaky.db, source: source({ 5: block(A5, 5, [tx(T)]) }, () => receipt()) }),
+    ).rejects.toThrow(/duplicate key/);
+    expect(flaky.attempts()).toBe(1);
+    expect(await ctx.db.select().from(blocks)).toHaveLength(0);
+  });
+
+  it("gives up after the bounded attempts, so a real deadlock still fails the height", async () => {
+    const flaky = conflictThenReal(ctx.db, pgError("40P01", "deadlock detected"), 99);
+    await expect(
+      ingestBlock(5, { db: flaky.db, source: source({ 5: block(A5, 5, [tx(T)]) }, () => receipt()) }),
+    ).rejects.toThrow(/deadlock/);
+    expect(flaky.attempts()).toBe(3);
+    expect(await ctx.db.select().from(blocks)).toHaveLength(0);
+  });
+});
+
+describe("isRetryableWriteConflict / withWriteConflictRetry", () => {
+  it("accepts only deadlock and serialization-failure codes, at any nesting depth", () => {
+    expect(isRetryableWriteConflict(pgError("40P01"))).toBe(true);
+    expect(isRetryableWriteConflict(pgError("40001"))).toBe(true);
+    expect(isRetryableWriteConflict({ cause: { cause: pgError("40001") } })).toBe(true);
+    expect(isRetryableWriteConflict(pgError("23505"))).toBe(false);
+    expect(isRetryableWriteConflict(new Error("plain"))).toBe(false);
+    expect(isRetryableWriteConflict(null)).toBe(false);
+    expect(isRetryableWriteConflict("40001")).toBe(false);
+  });
+
+  it("backs off between attempts and returns the first successful result", async () => {
+    const slept: number[] = [];
+    let calls = 0;
+    const out = await withWriteConflictRetry(
+      async () => {
+        calls += 1;
+        if (calls < 3) throw pgError("40001");
+        return "landed";
+      },
+      { sleep: async (ms) => void slept.push(ms) },
+    );
+    expect(out).toBe("landed");
+    expect(calls).toBe(3);
+    expect(slept).toEqual([25, 50]);
   });
 });

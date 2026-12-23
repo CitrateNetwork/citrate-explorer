@@ -143,6 +143,47 @@ export interface IngestOptions {
   source?: ChainSource;
 }
 
+/**
+ * Postgres deadlock (`40P01`) or serialization failure (`40001`): the server aborted and rolled
+ * back the whole write transaction, so re-running the same block is correct — nothing from the
+ * attempt survived. These appear under `INDEXER_PARALLEL>1`, where two workers can write
+ * overlapping multi-row sets (explorer#40 item 2). postgres-js nests the server's error, so
+ * `cause` is walked a few levels.
+ */
+export function isRetryableWriteConflict(err: unknown): boolean {
+  let e: unknown = err;
+  for (let depth = 0; e !== null && e !== undefined && depth < 4; depth++) {
+    const code = (e as { code?: unknown }).code;
+    if (code === "40P01" || code === "40001") return true;
+    e = (e as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+/** Attempts per block, and the wait before attempt n+1. */
+export const WRITE_CONFLICT_ATTEMPTS = 3;
+export const writeConflictDelayMs = (attempt: number): number => 25 * 2 ** (attempt - 1);
+
+/**
+ * Runs `fn`, retrying only a retryable write conflict. Any other error propagates on the first
+ * attempt: a unique violation or a syntax error is not made better by running it again.
+ */
+export async function withWriteConflictRetry<T>(
+  fn: () => Promise<T>,
+  opts: { attempts?: number; sleep?: (ms: number) => Promise<void> } = {},
+): Promise<T> {
+  const attempts = opts.attempts ?? WRITE_CONFLICT_ATTEMPTS;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt >= attempts || !isRetryableWriteConflict(err)) throw err;
+      await sleep(writeConflictDelayMs(attempt));
+    }
+  }
+}
+
 interface FetchedTx {
   hash: string;
   receipt: IngestReceipt;
@@ -212,11 +253,14 @@ export async function ingestBlock(ref: number | "latest", opts: IngestOptions = 
       })),
     ),
   );
+  // Sorted, so two workers writing overlapping transactions insert in the same key order and cannot
+  // deadlock on it (explorer#40 item 2). Same rows, one canonical order.
+  transferRows.sort((a, b) => (a.txHash < b.txHash ? -1 : a.txHash > b.txHash ? 1 : a.logIndex - b.logIndex));
   const newTokens = await fetchNewTokens(db, source, transferRows);
   const created = await readCreations(source, txs, fetched, block.height);
 
   let superseded = 0;
-  await db.transaction(async (tx) => {
+  await withWriteConflictRetry(() => db.transaction(async (tx) => {
     // 1. Reorg: a different live (non-superseded, non-final) block already at this
     //    height is displaced by the incoming one — mark it superseded, never delete.
     const displaced = await tx
@@ -401,7 +445,7 @@ export async function ingestBlock(ref: number | "latest", opts: IngestOptions = 
         console.warn(`[indexer] contracts: block ${block.height}: contract write failed, left for the backfill: ${(err as Error).message}`);
       }
     }
-  });
+  }));
 
   return { persisted: true, height: block.height, hash: block.hash, txCount: txs.length, finalized, superseded };
 }
