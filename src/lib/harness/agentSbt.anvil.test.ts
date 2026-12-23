@@ -317,4 +317,32 @@ suite("AgentSBT on a real anvil deploy", () => {
     expect(missing.structuredContent.found).toBe(false);
     expect(missing.structuredContent.note).toMatch(/Agent #7 is not registered \(3 agents so far\)/);
   });
+
+  it("reads a non-owner member's self-mint under the configured member organization", async () => {
+    const member = (await wallet.getAddresses())[4];
+    expect(member).toBeDefined();
+    expect(member.toLowerCase()).not.toBe(admin.toLowerCase());
+    const { timestamp } = await pub.getBlock();
+    const subHash = keccak256(stringToBytes("explorer-anvil-member-sub"));
+    await send(membership, artifact("CitrateMemberSBT").abi, "mintMember", [member, subHash, timestamp, timestamp + 86400n]);
+    await send(sbt, agentAbi, "setMemberOrg", [3n]);
+    const tokenId = (await pub.readContract({ address: sbt, abi: agentAbi, functionName: "nextTokenId" })) as bigint;
+    const hash = await wallet.writeContract({
+      account: member,
+      chain: null,
+      address: sbt,
+      abi: agentAbi,
+      functionName: "mintAgentAsMember",
+      args: [didHashFor(member), keccak256(stringToBytes("explorer-anvil-member-fingerprint"))],
+    });
+    expect((await pub.waitForTransactionReceipt({ hash })).status).toBe("success");
+    const agent = await harness.readAgent({ client: pub, address: sbt }, tokenId);
+    expect(agent?.owner).toBe(member.toLowerCase());
+    expect(agent?.mintSender).toBe(member.toLowerCase());
+    expect(agent?.mint?.txHash).toBe(hash);
+    expect(agent?.parentOrg.id).toBe("3");
+    expect(agent?.parentOrg.contract).toBe(org.toLowerCase());
+    expect(agent?.parentOrg.active).toBe(true);
+    expect(agent?.parentOrg.did).toBe(keccak256(stringToBytes("did:citrate:org:explorer-anvil-test-3")));
+  });
 });
