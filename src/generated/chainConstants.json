@@ -248,12 +248,12 @@
   "genesisAllocations": [
     {
       "address": "0x000000000000000000000000000000c17a7ee001",
-      "label": "Emission pool",
+      "label": "Emission pool holder (block subsidy)",
       "genesisSalt": "500000000"
     },
     {
       "address": "0x9346ed3b72a6d91eca7ac03f7ad852b81ebd8829",
-      "label": "Treasury",
+      "label": "Genesis treasury",
       "genesisSalt": "189900000"
     },
     {
@@ -273,7 +273,7 @@
     },
     {
       "address": "0xb5033704675414a784e0b82a4d8dba7e18b635cb",
-      "label": "Node grant pool",
+      "label": "Node grant pool (block-0 stake grants)",
       "genesisSalt": "30000000"
     },
     {
@@ -283,7 +283,7 @@
     },
     {
       "address": "0x6d4179b8d1e8a0e66eefd1726782aaf7f519019c",
-      "label": "EntryPoint (paymaster deposit)",
+      "label": "EntryPoint (paymaster gas deposit)",
       "genesisSalt": "100000"
     }
   ]

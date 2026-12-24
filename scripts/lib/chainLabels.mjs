@@ -56,12 +56,12 @@ export const GENESIS_LABELS = {
  * the address (a `contracts` or `accounts` key, or `emissionPoolHolder`).
  */
 export const TOK1B_GENESIS_LABELS = {
-  emissionPoolHolder: "Emission pool",
-  Treasury: "Treasury",
+  emissionPoolHolder: "Emission pool holder (block subsidy)",
+  Treasury: "Genesis treasury",
   RESERVE_A: "Reserve A",
   RESERVE_B: "Reserve B",
   RESERVE_C: "Reserve C",
   TeamVesting: "Team vesting",
-  NodeGrantPool: "Node grant pool",
-  EntryPoint: "EntryPoint (paymaster deposit)",
+  NodeGrantPool: "Node grant pool (block-0 stake grants)",
+  EntryPoint: "EntryPoint (paymaster gas deposit)",
 };
