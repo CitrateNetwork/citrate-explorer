@@ -6,6 +6,10 @@ Agentile sprint record under `.agentile/sprints/`.
 
 ## [Unreleased]
 
+### Changed · Block-zero labels (RM13)
+- Clarify four TOK1B allocation labels on network 40204. Check each label against its
+  named account in the address book. Balances, account order and precompiles are unchanged.
+
 ### Changed: address book synced to the live 40204 network (2026-12-11 genesis)
 - `src/generated/addresses.json` is identical to citrate-chain `contracts/addresses/40204.json`
   (`bookKind` tok1b, block 0 `0xe369690404ecbcaeeeca7e9706ee0398e25c8d35e49c9752ff3fa94fdcdff82e`).

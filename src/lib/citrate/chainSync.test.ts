@@ -310,6 +310,24 @@ describe("the vendored book and its generated constants agree", () => {
     expect(generated.genesisAllocations.reduce((s, g) => s + BigInt(g.genesisSalt), 0n)).toBe(1_000_000_000n);
   });
 
+  it("binds each funded genesis account to its own display label", () => {
+    const accounts: Record<string, string> = {
+      ...vendoredBook.contracts,
+      ...vendoredBook.accounts,
+      emissionPoolHolder: vendoredBook.emissionPoolHolder,
+    };
+    const byAddress = new Map(
+      generated.genesisAllocations.map((g) => [g.address.toLowerCase(), g.label] as const),
+    );
+    expect(byAddress.size).toBe(generated.genesisAllocations.length);
+    expect(byAddress.size).toBe(Object.keys(TOK1B_GENESIS_LABELS).length);
+    for (const [name, label] of Object.entries(TOK1B_GENESIS_LABELS)) {
+      const address = accounts[name];
+      expect(address).toBeDefined();
+      expect(byAddress.get(address?.toLowerCase() ?? "")).toBe(label);
+    }
+  });
+
   it("every book precompile is in the catalog with a description, and the retired slots say so", () => {
     for (const [name, a] of Object.entries(vendoredBook.precompiles)) {
       expect(PRECOMPILES[a.toLowerCase()]).toEqual({ name, purpose: PRECOMPILE_DESCRIPTIONS[name as keyof typeof PRECOMPILE_DESCRIPTIONS] });
