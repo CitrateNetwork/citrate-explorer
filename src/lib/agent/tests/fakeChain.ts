@@ -24,7 +24,10 @@ import { keccak256, toBytes } from "viem";
 // and still build this fake inside the mock factory without an import cycle.
 const IMPL_SLOT = `0x${(BigInt(keccak256(toBytes("eip1967.proxy.implementation"))) - 1n).toString(16).padStart(64, "0")}`;
 
+/** The connected account in most tests: an account that holds code on the fake chain. */
 export const ALICE = "0x00000000000000000000000000000000000a11ce" as Address;
+/** A connected account with no code on the fake chain (a plain wallet key account). */
+export const KEY_ACCOUNT = "0x00000000000000000000000000000000000c0de0" as Address;
 export const MALLORY = "0x000000000000000000000000000000000000bad1" as Address;
 export const TOKEN = "0x1000000000000000000000000000000000000001" as Address;
 export const PROXY = "0x2000000000000000000000000000000000000002" as Address;
@@ -82,8 +85,10 @@ export interface FakeChainOptions {
 export const FORWARDER = "0x7000000000000000000000000000000000000007" as Address;
 
 export function fakeChain(opts: FakeChainOptions = {}) {
-  const balances = new Map<string, bigint>([[ALICE.toLowerCase(), 1000n]]);
+  const balances = new Map<string, bigint>([[ALICE.toLowerCase(), 1000n], [KEY_ACCOUNT.toLowerCase(), 1000n]]);
   const contracts = new Map<string, FakeContract>();
+  // ALICE is an account with code; KEY_ACCOUNT is deliberately absent from this map.
+  contracts.set(ALICE.toLowerCase(), { code: "0x6080604052600b" });
   const calls: Array<{ method: string; args: unknown }> = [];
   const slot = (a: Address) => `0x${a.slice(2).padStart(64, "0")}` as Hex;
 

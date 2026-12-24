@@ -11,17 +11,17 @@ import { approvalBlockers, initialApproval, setAcknowledged, setTyped } from "@/
 import { approvalFacts } from "@/lib/agent/wire";
 import { prepareFromRequest } from "@/lib/contract/request";
 import { createStoreInfoSource } from "@/lib/contract/infoSources";
-import { fakeChain, ALICE, MALLORY, PROXY, TOKEN } from "@/lib/agent/tests/fakeChain";
+import { fakeChain, ALICE, KEY_ACCOUNT, MALLORY, PROXY, TOKEN } from "@/lib/agent/tests/fakeChain";
 
 const noop = () => {};
-async function render(fn: string, args: unknown[], o: { address?: string; typed?: string; ack?: boolean; connected?: string | null } = {}) {
+async function render(fn: string, args: unknown[], o: { address?: string; typed?: string; ack?: boolean; connected?: string | null; from?: `0x${string}` } = {}) {
   const f = fakeChain();
   // The dialog's preparation path: kit prepareFromRequest from the connected wallet.
   const out = await prepareFromRequest({
     reader: f.reader,
     info: createStoreInfoSource((a) => f.deps.verified(a)),
     request: { address: o.address ?? TOKEN, function: fn, args },
-    from: ALICE,
+    from: o.from ?? ALICE,
     forwarder: f.deps.forwarder(),
     payableThresholdWei: f.deps.payableThresholdWei(),
   });
@@ -116,5 +116,20 @@ describe("approval dialog content", () => {
     const { html } = await render("transfer", [MALLORY, "1"], { connected: null });
     expect(html).toContain("Connect wallet");
     expect(html).not.toContain("Approve and sign");
+  });
+
+  it("a wallet key account with no code sees the named reason and a disabled Approve, though the simulation succeeds", async () => {
+    const { html, p } = await render("transfer", [MALLORY, "1"], { from: KEY_ACCOUNT, connected: KEY_ACCOUNT });
+    expect(p.simulation.status).toBe("ok");
+    expect(html).toContain("succeeds at latest");
+    expect(html).toContain("not on this network");
+    expect(approveButton(html)).toContain("disabled");
+  });
+
+  it("the same call from an account with code keeps Approve enabled", async () => {
+    const { html } = await render("transfer", [MALLORY, "1"]);
+    expect(html).not.toContain("not on this network");
+    expect(approveButton(html)).not.toBe("");
+    expect(approveButton(html)).not.toContain("disabled");
   });
 });

@@ -219,6 +219,8 @@ export interface PreparedWrite {
   /** What the user types to confirm an elevated write (the function name); null when not elevated. */
   confirmPhrase: string | null;
   gasless: { eligible: boolean; reason: string };
+  /** Whether the sender holds code, read with `eth_getCode` in this preparation; null with no sender or when the read failed. */
+  sender: { hasCode: boolean | null };
   /** ms since epoch. A preparation older than PREPARED_WRITE_TTL_MS must be prepared again. */
   preparedAt: number;
   /** Always false: a PreparedWrite is a proposal. Only approveWrite (a user click) + executeWrite sends it. */
@@ -296,7 +298,7 @@ async function gaslessEligibility(
   from: Address | null,
   forwarder: Address | null | undefined,
 ): Promise<{ eligible: boolean; reason: string }> {
-  if (!forwarder) return { eligible: false, reason: "The gasless forwarder is not deployed on this network yet." };
+  if (!forwarder) return { eligible: false, reason: "The gasless forwarder is not on this network." };
   if (!from) return { eligible: false, reason: "Connect a wallet to sign a gasless request." };
   if (value !== 0n) return { eligible: false, reason: "The gasless relay does not sponsor calls that send SALT (the value must be 0)." };
   if (!isSponsorableTarget(to)) return { eligible: false, reason: "The gasless relay only sponsors calls to Citrate federation contracts." };
@@ -392,6 +394,15 @@ export async function prepareWrite(opts: {
   const gasless = simulation.status === "reverted" || simulation.status === "unavailable"
     ? { eligible: false, reason: `Not offered: the simulation ${simulation.status === "reverted" ? "reverted" : "could not run"}.` }
     : await gaslessEligibility(opts.reader, to, value, gas.estimate, from, opts.forwarder);
+  let senderHasCode: boolean | null = null;
+  if (from) {
+    try {
+      const code = await opts.reader.getCode(from);
+      senderHasCode = code !== "0x" && code !== "0x0";
+    } catch {
+      senderHasCode = null;
+    }
+  }
   const preparedAt = (opts.now ?? Date.now)();
   const id = keccak256(
     concat([
@@ -419,6 +430,7 @@ export async function prepareWrite(opts: {
     elevated: risk.elevated,
     confirmPhrase: risk.confirmPhrase,
     gasless,
+    sender: { hasCode: senderHasCode },
     preparedAt,
     executable: false as const,
   });
